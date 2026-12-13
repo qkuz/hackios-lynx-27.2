@@ -18,6 +18,9 @@ echo "Copying Mali-G710 v10 Metal backend..."
 mkdir -p "$TARGET/components/metal/plugin/src/mali"
 cp -v "$HERE"/metal/mali/* "$TARGET/components/metal/plugin/src/mali/"
 
+echo "Copying userland shims (TrollStore iOS 27, Metal SIGSEGV guard, CB barrier)..."
+cp -v "$HERE"/userland/* "$TARGET/darwin/userland/"
+
 echo "Applying upstream patch (hakios-darwin27-lynx.patch)..."
 git -C "$TARGET" apply --check "$HERE/patches/hakios-darwin27-lynx.patch"
 git -C "$TARGET" apply "$HERE/patches/hakios-darwin27-lynx.patch"

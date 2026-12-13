@@ -1241,8 +1241,8 @@ done:
  * was before (the window server's own crash line, inject.c), and then as they would have.
  */
 static __thread sigjmp_buf *compile_guard;
-static struct sigaction guard_before[3];
-static const int guard_signals[3] = { SIGTRAP, SIGABRT, SIGILL };
+static struct sigaction guard_before[5];
+static const int guard_signals[5] = { SIGTRAP, SIGABRT, SIGILL, SIGSEGV, SIGBUS };
 static pthread_once_t guard_once = PTHREAD_ONCE_INIT;
 
 /* where a compile stopped (11-13): the stopping thread's frames as image + offset, for the refusal's sentence */
@@ -1295,7 +1295,7 @@ guard_handler(int signal_number, siginfo_t *info, void *context)
 		guard_frames(context);
 		siglongjmp(*compile_guard, signal_number);
 	}
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 5; i++) {
 		if (guard_signals[i] != signal_number) {
 			continue;
 		}
@@ -1321,7 +1321,7 @@ guard_install(void)
 	memset(&action, 0, sizeof(action));
 	action.sa_sigaction = guard_handler;
 	action.sa_flags = SA_SIGINFO | SA_NODEFER;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 5; i++) {
 		sigaction(guard_signals[i], &action, &guard_before[i]);
 	}
 }

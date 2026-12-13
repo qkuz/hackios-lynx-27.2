@@ -1,3 +1,17 @@
+diff --git a/.gitignore b/.gitignore
+index 466d117..51ad7e9 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -51,3 +51,9 @@ qemu-kernel.log
+ 
+ # the board lock bench takes for a run (BOARD.lock at the top)
+ /*.lock
++
++# Pixel 7a (lynx) proprietary Android images, Apple IPSW identity header, and loader build artifacts (contain firmware blobs)
++/lynx-phone/
++/lynx-port/kernel.gspe
++/lynx-port/lynxld/out/
++/lynx-port/lynxld/identity.h
 diff --git a/components/brightness/inject_brightness.c b/components/brightness/inject_brightness.c
 index 9a37cf9..a424ae1 100644
 --- a/components/brightness/inject_brightness.c
@@ -224,6 +238,87 @@ index 405669c..c7fe522 100644
  unsigned hakios_metal_program_color_writes(hakios_metal_program* p) {
      const Program& program = p->program->program;
      unsigned mask = 0;
+diff --git a/components/metal/plugin/src/texture.cpp b/components/metal/plugin/src/texture.cpp
+index ad81371..48f04c4 100644
+--- a/components/metal/plugin/src/texture.cpp
++++ b/components/metal/plugin/src/texture.cpp
+@@ -1098,6 +1098,8 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
+         {0x32433068u, 4},   // '2C0h': two halves
+         {0x32433066u, 8},   // '2C0f': two floats
+         {0x52476841u, 8},   // 'RGhA': four halves
++        {0x26526841u, 8},   // '&RhA': four halves (compressed on Apple's GPUs), as 'RGhA' here: WidgetRenderer's 352x352
++                            // widgets, 8 bytes a pixel in their rows -- refused, they were asked for again and again
+         {0x52476641u, 16},  // 'RGfA': four floats
+     };
+     uint32_t surfaceBytes = 0;
+diff --git a/darwin/userland/inj26.sh b/darwin/userland/inj26.sh
+index e16c8d8..2b941eb 100755
+--- a/darwin/userland/inj26.sh
++++ b/darwin/userland/inj26.sh
+@@ -46,7 +46,8 @@ $DYN "${SB_DEFS[@]}" -DHAKIOS_POSTER_SWITCHER=1 -dynamiclib -install_name /hakio
+ $DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
+ # (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c,
+ # and has HEIC pictures decoded by VideoToolbox rather than its tile decoder, which fails here: darwin/userland/heic_vt.c --
+-# in SpringBoard too, through libhakios-sb.dylib)
++# in SpringBoard too, through libhakios-sb.dylib), and has CoreBluetooth's barrier wait 100 ms at most, not for ever for
++# a bluetoothd that does not answer (darwin/userland/cb_barrier.c: Settings stopped as it went to the background)
+ # the App Store's SAP (Mescal) signature, made by sapd on the phone (tools/sapd), and the storefront it answers with
+ # (components/apple-id/src/inject_mescal.m and inject_store.c; root26-darwin.sh STOREFRONT=1 injects them into the store daemons)
+ $DYN -dynamiclib -install_name /hakios/lib/libhakios-mescal.dylib -framework Foundation -lobjc -fobjc-arc -o "$O/libhakios-mescal.dylib" "$RN/../components/apple-id/src/inject_mescal.m"
+@@ -68,7 +69,7 @@ $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-fairplay.dylib -fr
+ # the layer tree of any application on the notification com.hakios.layers (rwtouch notify): inject_sb.c alone, which in a
+ # program that is not SpringBoard does only that (root26-darwin.sh LAYERS="NAME ...")
+ $DYN -dynamiclib -install_name /hakios/lib/libhakios-layers.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-layers.dylib" "$O/src/inject_sb.c"
+-$DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c"
++$DYN -dynamiclib -install_name /hakios/lib/libhakios-statusbar.dylib -framework CoreFoundation -framework IOKit -lobjc -F"$SDK/System/Library/PrivateFrameworks" -weak_framework CMPhoto -o "$O/libhakios-statusbar.dylib" -I"$O/boards" "$RN/../components/statusbar/inject_statusbar.c" "$RN/userland/uncaught.c" "$RN/userland/heic_vt.c" "$RN/userland/cb_barrier.c"
+ # the audio server's output device (AudioServerPlugIn, arm64e: the audio server is): the speaker route and its
+ # volume, Control Center's slider included; the samples go to /dev/hakios-audio when the kernel has it
+ $DYN -DHAKIOS_IOS27 -bundle -framework CoreFoundation -o "$O/HakiosAudio" "$RN/../components/audio/audio_plugin.c"
+@@ -109,6 +110,12 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
+ # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
+ $DYN -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib -framework CoreFoundation -o "$O/libhakios-locationd.dylib" \
+ 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
++# TrollStore iOS 27 compatibility shim (Error 173 system-app ldid lookup + Error 181 modern LaunchServices registration)
++$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-troll.dylib -framework Foundation -o "$O/libhakios-troll.dylib" \
++	"$RN/userland/inject_troll.m"
++# SIGSEGV/SIGBUS compiler guard for HakiosMetalDevice (catches Mesa Bifrost shader compiler NULL derefs cleanly)
++$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-metal-guard.dylib -framework Foundation -o "$O/libhakios-metal-guard.dylib" \
++	"$RN/userland/inject_metal_guard.m"
+ for f in "$O"/*.dylib "$O/HakiosAudio"; do
+ 	pac_strip "$f"
+ 	"$LDID" -S "$f"
+diff --git a/darwin/userland/root26-darwin.sh b/darwin/userland/root26-darwin.sh
+index 5cb1421..9d0e8bb 100644
+--- a/darwin/userland/root26-darwin.sh
++++ b/darwin/userland/root26-darwin.sh
+@@ -88,6 +88,10 @@ pac_strip "$OBJ/blue_test"
+ $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
+ pac_strip "$OBJ/oslog"
+ "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
++# iOS 27 LaunchServices registration helper for TrollStore (Error 181 + embedded framework ad-hoc re-signing)
++$DYN -O2 -fobjc-arc -framework Foundation -o "$OBJ/lsreg" "$RN/userland/lsreg.m"
++pac_strip "$OBJ/lsreg"
++"$LDID" -S"$RN/userland/lsreg.entitlements" "$OBJ/lsreg"
+ 
+ # --- the tree ----------------------------------------------------------------------------------------
+ rm -rf "$T"
+@@ -100,6 +104,7 @@ cp "$OBJ/var_store" "$T/bin/var_store"
+ cp "$OBJ/net_test" "$T/bin/net_test"
+ cp "$OBJ/devname_test" "$T/bin/devname_test"
+ cp "$OBJ/oslog" "$T/bin/oslog"
++cp "$OBJ/lsreg" "$T/bin/lsreg"
+ cp "$OBJ/blue_test" "$T/bin/blue_test"
+ # EXTRA_BIN="FILE ...": more programs of ours for a job list (a probe), into /hakios/bin, through pacstrip as the others
+ for f in ${EXTRA_BIN:-}; do
+@@ -446,6 +451,8 @@ echo "/hakios/lib/libhakios-locationd.dylib locationd" >> $T/etc/inject.conf
+ # saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
+ # part in every one of them, Weather's own only in Weather)
+ echo "/hakios/lib/libhakios-weather.dylib Weather WeatherWidget WeatherIntents WeatherAppIntents WeatherDiagnosticExtension WeatherPoster Fitness" >> $T/etc/inject.conf
++echo "/hakios/lib/libhakios-troll.dylib TrollStore trollstorehelper uicache" >> $T/etc/inject.conf
++echo "/hakios/lib/libhakios-metal-guard.dylib Telegram Swiftgram" >> $T/etc/inject.conf
+ # STOREFRONT=1: the App Store's SAP (Mescal) signature from sapd on the phone, and a storefront answered, so the
+ # storefront-token request is signed and amp-api returns the catalog (components/apple-id/src/inject_store.c, inject_mescal.m).
+ # STORE_FROM_VAR=1 puts the store library in /var instead, with a copy of it in var.skel so it is always
 diff --git a/drivers/board/apple80211.c b/drivers/board/apple80211.c
 index 62befdb..2534451 100644
 --- a/drivers/board/apple80211.c
@@ -1190,6 +1285,599 @@ index a27bd1a..0b3db28 100644
  	ab->qmi.ce_cfg.tgt_ce_len = ab->hw_params.target_ce_count;
  	ab->qmi.ce_cfg.tgt_ce = ab->hw_params.target_ce_config;
  	ab->qmi.ce_cfg.svc_to_ce_map_len = ab->hw_params.svc_to_ce_map_len;
+diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
+index 288a790..a959815 100644
+--- a/kernel/patches/0002-platform-arm64.patch
++++ b/kernel/patches/0002-platform-arm64.patch
+@@ -909,7 +909,7 @@ diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+ --- a/osfmk/arm64/locore.s
+ +++ b/osfmk/arm64/locore.s
+-@@ -980,6 +980,133 @@ el1_sp1_serror_vector_long:
++@@ -980,6 +980,143 @@ el1_sp1_serror_vector_long:
+  .endmacro
+  
+  el0_synchronous_vector_64_long:
+@@ -948,7 +948,17 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+ +	movk	x2, #0x16e, lsl #16
+ +	cbz		x1, Lhakios_tb_have
+ +	mrs		x2, CNTVCT_EL0						// the counter (CNTPCT too: the kernel's time is the virtual one)
+-+	add		x2, x2, x2, lsr #2					// at 24 MHz
+++	adrp	x3, EXT(hakios_timebase_24)@page
+++	add		x3, x3, EXT(hakios_timebase_24)@pageoff
+++	ldr		w3, [x3]
+++	cmp		w3, #2
+++	b.eq	Lhakios_tb_24576
+++	add		x2, x2, x2, lsr #2					// 19.2 MHz -> 24 MHz (5/4)
+++	b		Lhakios_tb_have
+++Lhakios_tb_24576:
+++	add		x3, x2, x2, lsl #1					// 3 * hw
+++	add		x3, x3, #127						// 3 * hw + 127
+++	sub		x2, x2, x3, lsr #7					// hw - ((3*hw + 127) >> 7) = floor(125 * hw / 128)
+ +Lhakios_tb_have:
+ +	ubfx	x1, x0, #5, #5						// Rt
+ +	cmp		x1, #31
+@@ -1043,7 +1053,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+  	EL0_64_VECTOR	sync
+  	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+  	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+-@@ -1061,15 +1188,48 @@ check_ktrr_sctlr_trap:
++@@ -1061,15 +1198,48 @@ check_ktrr_sctlr_trap:
+  	.text
+  	.align 2
+  fleh_dispatch64:
+@@ -1093,7 +1103,7 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+  	cmp		x23, #(PSR64_MODE_EL0)
+  	bne		1f
+  
+-@@ -1949,6 +2109,21 @@ Lskip_el0_eret_mapping:
++@@ -1949,6 +2119,21 @@ Lskip_el0_eret_mapping:
+  #endif /* !__ARM_KERNEL_PROTECT__ */
+  
+  Lexception_return_restore_registers:
+@@ -1118,27 +1128,29 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+ --- a/osfmk/arm64/machine_routines.c
+ +++ b/osfmk/arm64/machine_routines.c
+-@@ -907,6 +907,9 @@ ml_get_machine_mem(void)
++@@ -907,6 +907,10 @@ ml_get_machine_mem(void)
+  	return machine_info.memory_size;
+  }
+  
+ +extern void loader_return(void);
+ +extern void hakios_adreno_stop(void);
+++extern void hakios_platform_halt(int reboot);
+ +
+  __attribute__((noreturn))
+  void
+  halt_all_cpus(boolean_t reboot)
+-@@ -918,6 +921,9 @@ halt_all_cpus(boolean_t reboot)
++@@ -918,6 +922,10 @@ halt_all_cpus(boolean_t reboot)
+  		printf("CPU halted\n");
+  		PEHaltRestart(kPEHaltCPU);
+  	}
+-+	/* No platform driver powers the machine off: hand control (and the log) back to the loader. */
+++	/* Board-specific power-off / restart (e.g. Pixel 7a PSCI + PMIC SMPL/WTSR); falls through to loader_return. */
+ +	hakios_adreno_stop();
+++	hakios_platform_halt(reboot);
+ +	loader_return();
+  	while (1) {
+  		;
+  	}
+-@@ -1140,6 +1146,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
++@@ -1140,6 +1148,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
+  #endif
+  }
+  
+@@ -1200,7 +1212,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  void
+  ml_parse_cpu_topology(void)
+  {
+-@@ -1153,6 +1214,7 @@ ml_parse_cpu_topology(void)
++@@ -1153,6 +1216,7 @@ ml_parse_cpu_topology(void)
+  	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
+@@ -1208,7 +1220,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  
+  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+  	// so that we trigger a panic later in the boot process, once serial is enabled.
+-@@ -1218,6 +1280,11 @@ ml_parse_cpu_topology(void)
++@@ -1218,6 +1282,11 @@ ml_parse_cpu_topology(void)
+  
+  		cpu->phys_id = (uint32_t)ml_readprop(child, "reg", ML_READPROP_MANDATORY);
+  
+@@ -1220,7 +1232,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  		cpu->l2_cache_size = (uint32_t)ml_readprop(child, "l2-cache-size", 0);
+  		cpu->l2_cache_id = (uint32_t)ml_readprop(child, "l2-cache-id", 0);
+  		cpu->l3_cache_size = (uint32_t)ml_readprop(child, "l3-cache-size", 0);
+-@@ -1334,6 +1401,7 @@ ml_parse_cpu_topology(void)
++@@ -1334,6 +1403,7 @@ ml_parse_cpu_topology(void)
+  	cluster_offsets[0] = 0;
+  #endif
+  	assert(topology_info.boot_cpu != NULL);
+@@ -1228,7 +1240,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  	ml_read_chip_revision(&topology_info.chip_revision);
+  	ml_cluster_power_override(&topology_info.cluster_power_down);
+  
+-@@ -1414,7 +1482,7 @@ ml_get_boot_cluster_type(void)
++@@ -1414,7 +1484,7 @@ ml_get_boot_cluster_type(void)
+  int
+  ml_get_cpu_number(uint32_t phys_id)
+  {
+@@ -1237,7 +1249,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  
+  	for (unsigned i = 0; i < topology_info.num_cpus; i++) {
+  		if (topology_info.cpus[i].phys_id == phys_id) {
+-@@ -1705,6 +1773,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
++@@ -1705,6 +1775,12 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+  
+  	processor_t processor = PERCPU_GET_WITH_BASE(other_percpu_base(this_cpu_datap->cpu_number), processor);
+  	*processor_out = processor;
+@@ -1250,7 +1262,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  	if (!is_boot_cpu) {
+  		smr_cpu_init(*processor_out);
+  	}
+-@@ -2465,6 +2539,22 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
++@@ -2465,6 +2541,28 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+  #define KERNEL_CNTKCTL_EL1   "CNTKCTL_EL1"
+  #endif
+  
+@@ -1261,31 +1273,40 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+ + * (osfmk/arm64/locore.s), so the kernel, the commpage's offsets and every reader in userspace agree
+ + * to the tick.  hakios_tb_emulated counts those answers (approximately: no atomics in the vector).
+ + */
+-+extern bool hakios_timebase_24;
+++extern uint32_t hakios_timebase_24;
+ +uint64_t hakios_tb_emulated;
+ +
+ +static inline uint64_t
+ +hakios_timebase(uint64_t hw)
+ +{
+-+	return __probable(hakios_timebase_24) ? hw + (hw >> 2) : hw;
+++	if (__probable(hakios_timebase_24 == 2)) {
+++		return hw - (((hw << 1) + hw + 127) >> 7);
+++	}
+++	if (hakios_timebase_24 == 1) {
+++		return hw + (hw >> 2);
+++	}
+++	return hw;
+ +}
+ +
+  /*
+   * Assumes fiq, irq disabled.
+   */
+-@@ -2476,6 +2566,11 @@ ml_set_decrementer(uint32_t dec_value)
++@@ -2476,6 +2574,14 @@ ml_set_decrementer(uint32_t dec_value)
+  	assert(ml_get_interrupts_enabled() == FALSE);
+  	cdp->cpu_decrementer = dec_value;
+  
+-+	/* hakios: the kernel's ticks are 24 MHz ones, the decrementer counts the 19.2 MHz crystal (rounded up: never early) */
+-+	if (hakios_timebase_24) {
+++	/* hakios: the kernel's ticks are 24 MHz ones, the decrementer counts the board's crystal (rounded up: never early) */
+++	if (hakios_timebase_24 == 1) {
+ +		dec_value = (uint32_t)(((uint64_t)dec_value * 4 + 4) / 5);
+++	} else if (hakios_timebase_24 == 2 && (int32_t)dec_value > 0) {
+++		uint64_t v = ((uint64_t)dec_value * 128 + 124) / 125;
+++		dec_value = v > 0x7fffffffULL ? 0x7fffffffU : (uint32_t)v;
+ +	}
+ +
+  	if (cdp->cpu_set_decrementer_func) {
+  		cdp->cpu_set_decrementer_func(dec_value);
+  	} else {
+-@@ -2490,7 +2585,7 @@ ml_set_decrementer(uint32_t dec_value)
++@@ -2490,7 +2596,7 @@ ml_set_decrementer(uint32_t dec_value)
+  static inline uint64_t
+  speculative_timebase(void)
+  {
+@@ -1294,7 +1315,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  }
+  
+  /**
+-@@ -2502,7 +2597,7 @@ static inline uint64_t
++@@ -2502,7 +2608,7 @@ static inline uint64_t
+  nonspeculative_timebase(void)
+  {
+  #if   __ARM_ARCH_8_6__
+@@ -1303,19 +1324,21 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  #else
+  	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
+  	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
+-@@ -2619,6 +2714,11 @@ ml_get_decrementer(void)
++@@ -2619,6 +2725,13 @@ ml_get_decrementer(void)
+  		assert(wide_val == (uint64_t)dec);
+  	}
+  
+ +	/* hakios: back to the kernel's 24 MHz ticks (what is left; an expired, negative one as it is) */
+-+	if (hakios_timebase_24 && (int32_t)dec > 0) {
+++	if (hakios_timebase_24 == 1 && (int32_t)dec > 0) {
+ +		dec += dec / 4;
+++	} else if (hakios_timebase_24 == 2 && (int32_t)dec > 0) {
+++		dec = (uint32_t)((uint64_t)dec - ((((uint64_t)dec << 1) + dec + 127) >> 7));
+ +	}
+ +
+  	return dec;
+  }
+  
+-@@ -2677,6 +2777,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
++@@ -2677,6 +2790,12 @@ _enable_timebase_event_stream(uint32_t bit_index)
+  
+  	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
+  
+@@ -1328,7 +1351,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
+  	cntkctl |= CNTKCTL_EL1_EVNTEN;
+  	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
+-@@ -2685,7 +2791,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
++@@ -2685,7 +2804,7 @@ _enable_timebase_event_stream(uint32_t bit_index)
+  	 * If the SOC supports it (and it isn't broken), enable
+  	 * EL0 access to the timebase registers.
+  	 */
+@@ -1337,7 +1360,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+  	}
+  
+-@@ -2708,11 +2814,19 @@ _enable_virtual_timer(void)
++@@ -2708,11 +2827,19 @@ _enable_virtual_timer(void)
+  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+  
+  	__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, cntvctl);
+@@ -1357,7 +1380,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  }
+  
+  void
+-@@ -2762,6 +2876,9 @@ wfe_timeout_configure(void)
++@@ -2762,6 +2889,9 @@ wfe_timeout_configure(void)
+  		events_per_sec = USEC_PER_SEC;
+  	}
+  	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
+@@ -1367,7 +1390,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+  	ticks_per_event = ticks_per_sec / events_per_sec;
+  
+  	/* Bit index of next power of two greater than ticks_per_event */
+-@@ -3394,6 +3511,17 @@ ml_unsafe_kernel_text_init(void)
++@@ -3394,6 +3524,17 @@ ml_unsafe_kernel_text_init(void)
+  	    size == sizeof(int)) {
+  		_unsafe_kernel_text_initialized = true;
+  		_unsafe_kernel_text = (0 == *(const int *)value);
+@@ -1668,7 +1691,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+ --- a/osfmk/arm64/start.s
+ +++ b/osfmk/arm64/start.s
+-@@ -126,6 +126,27 @@ LEXT(LowResetVectorBase)
++@@ -126,6 +126,67 @@ LEXT(LowResetVectorBase)
+  	.globl EXT(reset_vector)
+  LEXT(reset_vector)
+  	// Preserve x0 for start_first_cpu, if called
+@@ -1681,6 +1704,46 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+ +	 * that is not for this core to do.
+ +	 */
+ +	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+++	/*
+++	 * Firmware that starts a core in EL2 (Exynos / Tensor gs201: PSCI CPU_ON from a kernel the
+++	 * boot loader put in EL1 still comes up in EL2): drop to EL1 before touching EL1 state.
+++	 */
+++	mrs		x0, CurrentEL
+++	cmp		x0, #0x8
+++	b.ne	Lreset_in_el1
+++	mov		x0, #0x80000000						// HCR_EL2.RW: AArch64 EL1, no stage 2, no traps
+++	msr		HCR_EL2, x0
+++	mov		x0, #3								// CNTHCTL_EL2: EL1PCTEN | EL1PCEN
+++	msr		CNTHCTL_EL2, x0
+++	msr		CNTVOFF_EL2, xzr
+++	mov		x0, #0x33ff							// CPTR_EL2: no FP/SIMD trap
+++	msr		CPTR_EL2, x0
+++	msr		HSTR_EL2, xzr
+++	msr		VTTBR_EL2, xzr
+++	mrs		x0, MIDR_EL1
+++	msr		VPIDR_EL2, x0
+++	mrs		x0, MPIDR_EL1
+++	msr		VMPIDR_EL2, x0
+++	mrs		x0, S3_4_C12_C9_5					// ICC_SRE_EL2
+++	orr		x0, x0, #0x1						// SRE
+++	orr		x0, x0, #0x8						// Enable: EL1 may use GIC system registers
+++	msr		S3_4_C12_C9_5, x0
+++	isb
+++	MOV64	x0, 0x30D00800
+++	msr		SCTLR_EL1, x0
+++	mov		x0, #0x300000						// CPACR_EL1.FPEN
+++	msr		CPACR_EL1, x0
+++	isb
+++	ic		iallu
+++	tlbi	alle1
+++	dsb		sy
+++	isb
+++	mov		x0, #0x3c5							// EL1h, DAIF masked
+++	msr		SPSR_EL2, x0
+++	adr		x0, Lreset_in_el1
+++	msr		ELR_EL2, x0
+++	eret
+++Lreset_in_el1:
+ +	adrp	x0, EXT(LowSecondaryExceptionVectorBase)@page
+ +	add		x0, x0, EXT(LowSecondaryExceptionVectorBase)@pageoff
+ +	msr		VBAR_EL1, x0
+@@ -1696,7 +1759,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  	// Unlock the core for debugging
+  	msr		OSLAR_EL1, xzr
+  	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+-@@ -136,6 +157,7 @@ LEXT(reset_vector)
++@@ -136,6 +197,7 @@ LEXT(reset_vector)
+  	add     x0, x0, EXT(LowExceptionVectorBase)@pageoff
+  	msr     VBAR_EL1, x0
+  #endif
+@@ -1704,7 +1767,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  
+  
+  
+-@@ -143,8 +165,10 @@ LEXT(reset_vector)
++@@ -143,8 +205,10 @@ LEXT(reset_vector)
+  	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+  	add		x19, x19, EXT(ResetHandlerData)@pageoff
+  	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+@@ -1717,7 +1780,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  #else
+  	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+  #endif
+-@@ -243,40 +267,175 @@ LEXT(_start)
++@@ -243,40 +307,175 @@ LEXT(_start)
+  	.global	EXT(LowExceptionVectorBase)
+  LEXT(LowExceptionVectorBase)
+  	/* EL1 SP 0 */
+@@ -1909,7 +1972,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  	.align 12, 0
+  
+  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+-@@ -463,22 +622,51 @@ start_cpu:
++@@ -463,22 +662,51 @@ start_cpu:
+   * Cold boot init routine.  Called from __start
+   *   x0 - Boot args
+   */
+@@ -1964,7 +2027,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  
+  	// Get the kernel memory parameters from the boot args
+  	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
+-@@ -623,6 +811,7 @@ Lkernelcache_base_found:
++@@ -623,6 +851,7 @@ Lkernelcache_base_found:
+  	/* Ensure TTEs are visible */
+  	dsb		ish
+  
+@@ -1972,7 +2035,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  
+  	b		common_start
+  
+-@@ -743,10 +932,11 @@ common_start:
++@@ -743,10 +972,11 @@ common_start:
+  1:
+  	MSR_VBAR_EL1_X0
+  
+@@ -1986,7 +2049,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  	// Enable caches, MMU, ROP and JOP
+  	MOV64   x0, SCTLR_EL1_DEFAULT
+  	MSR_SCTLR_EL1_X0
+-@@ -757,6 +947,7 @@ common_start:
++@@ -757,6 +987,7 @@ common_start:
+  	cmp		x0, x1
+  	bne		.
+  #endif /* !VMAPPLE */
+@@ -1994,7 +2057,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  
+  #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+  	/* Watchtower
+-@@ -773,6 +964,40 @@ common_start:
++@@ -773,6 +1004,40 @@ common_start:
+  	// Clear thread pointer
+  	msr		TPIDR_EL1, xzr						// Set thread register
+  
+@@ -2035,7 +2098,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  
+  #if defined(APPLE_ARM64_ARCH_FAMILY)
+  	mrs		x12, MDSCR_EL1
+-@@ -785,6 +1010,7 @@ common_start:
++@@ -785,6 +1050,7 @@ common_start:
+  	mrs x12, MIDR_EL1
+  
+  	APPLY_TUNABLES x12, x13, x14
+@@ -2043,7 +2106,7 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+  
+  #if HAS_CLUSTER && !NO_CPU_OVRD
+  	// Unmask external IRQs if we're restarting from non-retention WFI
+-@@ -813,6 +1039,7 @@ common_start:
++@@ -813,6 +1079,7 @@ common_start:
+  	mov	lr, x21
+  #endif
+  
+@@ -2186,13 +2249,13 @@ diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine
+  static uint32_t pe_arm_init_timer(void *args);
+  
+  
+-+/* hakios: the kernel's absolute time is 5/4 of the 19.2 MHz counter (see pe_identify_machine) */
+-+bool hakios_timebase_24 = false;
+++/* hakios: 0 = native, 1 = 19.2 MHz -> 24 MHz (5/4), 2 = 24.576 MHz -> 24 MHz (125/128) */
+++uint32_t hakios_timebase_24 = 0;
+ +
+  /*
+   * pe_identify_machine:
+   *
+-@@ -146,6 +149,33 @@ pe_identify_machine(boot_args * bootArgs)
++@@ -146,6 +149,34 @@ pe_identify_machine(boot_args * bootArgs)
+  		}
+  	}
+  
+@@ -2213,12 +2276,13 @@ diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine
+ +	 * tb24=0: the timebase stays the counter's own 19.2 MHz (mach_timebase_info 625/12) and EL0 reads
+ +	 * the counter itself, as before; the default on a 19.2 MHz board, 1, gives iOS an iPhone's 24 MHz.
+ +	 */
+-+	if (gPEClockFrequencyInfo.timebase_frequency_hz == 19200000) {
+++	if (gPEClockFrequencyInfo.timebase_frequency_hz == 19200000 ||
+++	    gPEClockFrequencyInfo.timebase_frequency_hz == 24576000) {
+ +		uint32_t tb24 = 1;
+ +
+ +		(void)PE_parse_boot_argn("tb24", &tb24, sizeof(tb24));
+ +		if (tb24 != 0) {
+-+			hakios_timebase_24 = true;
+++			hakios_timebase_24 = (gPEClockFrequencyInfo.timebase_frequency_hz == 24576000) ? 2 : 1;
+ +			gPEClockFrequencyInfo.timebase_frequency_hz = 24000000;
+ +		}
+ +	}
+diff --git a/kernel/patches/0003-iokit.patch b/kernel/patches/0003-iokit.patch
+index 4ce20a1..c1ce393 100644
+--- a/kernel/patches/0003-iokit.patch
++++ b/kernel/patches/0003-iokit.patch
+@@ -1,7 +1,7 @@
+ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+ --- a/iokit/Kernel/IOPMrootDomain.cpp
+ +++ b/iokit/Kernel/IOPMrootDomain.cpp
+-@@ -564,7 +564,18 @@
++@@ -564,7 +564,18 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+  #endif /* !defined(XNU_TARGET_OS_OSX) */
+  
+  static uint32_t         gNoIdleFlag = 0;
+@@ -21,7 +21,7 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+  static uint32_t         gSwdPanic = 1;
+  static uint32_t         gSwdSleepTimeout = 0;
+  static uint32_t         gSwdWakeTimeout = 0;
+-@@ -1762,6 +1773,13 @@
++@@ -1762,6 +1773,13 @@ IOPMrootDomain::start( IOService * nub )
+  #endif /* DEVELOPMENT || DEBUG */
+  
+  	PE_parse_boot_argn("noidle", &gNoIdleFlag, sizeof(gNoIdleFlag));
+@@ -35,7 +35,7 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+  	PE_parse_boot_argn("swd_sleeptimeout", &gSwdSleepTimeout, sizeof(gSwdSleepTimeout));
+  	PE_parse_boot_argn("swd_waketimeout", &gSwdWakeTimeout, sizeof(gSwdWakeTimeout));
+  	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
+-@@ -7809,7 +7827,7 @@
++@@ -7809,7 +7827,7 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+  	// Conditions that prevent idle and demand system sleep.
+  
+  	do {
+diff --git a/kernel/patches/0005-vm.patch b/kernel/patches/0005-vm.patch
+index f397b1f..07c747f 100644
+--- a/kernel/patches/0005-vm.patch
++++ b/kernel/patches/0005-vm.patch
+@@ -140,6 +140,33 @@ diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+  	case DYLD_CHAINED_PTR_64:
+  		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
+  		break;
++diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
++--- a/osfmk/vm/vm_resident.c
+++++ b/osfmk/vm/vm_resident.c
++@@ -954,6 +954,9 @@ vm_pages_free_mask_clear(uint32_t index, int8_t bit)
++ 
++ #endif /* CONFIG_SPTM */
++ 
+++/* hakios: freed pages in front of the free queue (see vm_page_free_queue_enter) */
+++static TUNABLE(bool, hakios_free_hot, "hakios_free_hot", true);
+++
++ __attribute__((always_inline))
++ void
++ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
++@@ -1010,7 +1013,12 @@ vm_page_free_queue_enter(vm_memory_class_t class, vm_page_t mem, ppnum_t pnum)
++ 		mem->vmp_on_specialq = VM_PAGE_SPECIAL_Q_EMPTY;
++ 		mem->vmp_lopage      = false;
++ 		mem->vmp_canonical   = true;
++-		enter_first          = false;
+++		/* hakios: a page freed once the system runs goes in front, to be the next one taken -- its lines are
+++		 * still in the caches, and the zeroing of a fresh page or the copy into it writes over them instead of
+++		 * evicting another's, as Linux's per-CPU lists of hot pages do. Apple's way, at the back, takes each
+++		 * time the page longest free: cold, and on a virtual machine perhaps compressed by its host. Boot-arg
+++		 * hakios_free_hot=0 puts them at the back again. */
+++		enter_first          = hakios_free_hot && startup_phase >= STARTUP_SUB_KMEM;
++ 		break;
++ 	}
++ 
+ diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+ --- a/osfmk/vm/vm_shared_region.c
+ +++ b/osfmk/vm/vm_shared_region.c
+diff --git a/tools/apfs/mkapfs.py b/tools/apfs/mkapfs.py
+index 92b7ea8..c338c9d 100755
+--- a/tools/apfs/mkapfs.py
++++ b/tools/apfs/mkapfs.py
+@@ -328,11 +328,32 @@ class Volume:
+         for node in files:
+             node.size = os.path.getsize(node.source)
+         forks = iter(())
++        pool = None
+         if self.compress:
+-            # compressed by as many processes as there are processors, taken in the files' order
+-            pool = concurrent.futures.ProcessPoolExecutor()
+-            forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
+-                             chunksize=16)
++            # Bounded in-flight window to avoid buffering gigabytes of compressed dyld subcaches in RAM (OOM on WSL)
++            import collections
++            max_w = min(4, os.cpu_count() or 1)
++            pool = concurrent.futures.ProcessPoolExecutor(max_workers=max_w)
++            to_compress = [n.source for n in files if n.size > 0 and not self.is_plain(n)]
++            def bounded_forks():
++                it = iter(to_compress)
++                pending = collections.deque()
++                for _ in range(max_w * 2):
++                    try:
++                        p = next(it)
++                    except StopIteration:
++                        break
++                    pending.append(pool.submit(compressed_fork, p))
++                while pending:
++                    fut = pending.popleft()
++                    res = fut.result()
++                    try:
++                        p = next(it)
++                        pending.append(pool.submit(compressed_fork, p))
++                    except StopIteration:
++                        pass
++                    yield res
++            forks = bounded_forks()
+         for node in files:
+             if node.size == 0:
+                 continue
+diff --git a/userland/userland/src/net_test.m b/userland/userland/src/net_test.m
+index 9b75327..537754d 100644
+--- a/userland/userland/src/net_test.m
++++ b/userland/userland/src/net_test.m
+@@ -502,25 +502,40 @@ wifi(void)
+ 	char arguments[1024] = "";
+ 	size_t size = sizeof(arguments) - 1;
+ 	double start = seconds();
+-	bool wanted = false, there = false;
++	bool wifi_wanted = false, usbnet_wanted = false, there = false;
+ 
+ 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+ 		return;
+ 	}
+ 	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
+-		wanted |= strcmp(word, "wifi=1") == 0;
++		wifi_wanted |= (strncmp(word, "wifi=", 5) == 0 && atoi(word + 5) > 0);
++		usbnet_wanted |= strcmp(word, "usb_net=1") == 0;
+ 	}
+-	if (!wanted) {
++	if (!wifi_wanted && !usbnet_wanted) {
+ 		return;
+ 	}
+ 	while (!(there = if_nametoindex("en0") != 0) && seconds() - start < 120) {
+ 		usleep(500000);
+ 	}
+ 	if (!there) {
+-		printf("net_test: wifi: no en0 after %.0f s: the radio has not come up\n", seconds() - start);
++		printf("net_test: wifi: no en0 after %.0f s: the interface has not come up\n", seconds() - start);
+ 		return;
+ 	}
+ 	printf("net_test: wifi: en0 is there after %.1f s\n", seconds() - start);
++	if (usbnet_wanted && !wifi_wanted) {
++		/* usb_net=1 attaches en0 without BoardWLAN IOKit objects: wait for configd's IPConfiguration and start DHCP */
++		for (int t = 0; t < 60; t++) {
++			mach_port_t server = MACH_PORT_NULL;
++			if (bootstrap_look_up(bootstrap_port, "com.apple.network.IPConfiguration", &server) == KERN_SUCCESS) {
++				mach_port_deallocate(mach_task_self(), server);
++				break;
++			}
++			usleep(500000);
++		}
++		printf("net_test: usb_net: asking configd IPConfiguration for DHCP on en0 after %.1f s\n", seconds() - start);
++		dhcp("en0");
++		return;
++	}
+ 	for (;;) {
+ 		SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+ 		NSArray *keys = session ? CFBridgingRelease(SCDynamicStoreCopyKeyList(session, CFSTR("Setup:/Network/Service/[^/]+/Interface"))) : nil;
 diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
 index 627bd84..4d2b87a 100644
 --- a/kernel/patches/0001-build.patch
@@ -1296,187 +1984,3 @@ index 627bd84..4d2b87a 100644
   iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
   iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
   iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
-diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
-index 288a790..7a87752 100644
---- a/kernel/patches/0002-platform-arm64.patch
-+++ b/kernel/patches/0002-platform-arm64.patch
-@@ -1118,27 +1118,29 @@ diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
- diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
- --- a/osfmk/arm64/machine_routines.c
- +++ b/osfmk/arm64/machine_routines.c
--@@ -907,6 +907,9 @@ ml_get_machine_mem(void)
-+@@ -907,6 +907,10 @@ ml_get_machine_mem(void)
-  	return machine_info.memory_size;
-  }
-  
- +extern void loader_return(void);
- +extern void hakios_adreno_stop(void);
-++extern void hakios_platform_halt(int reboot);
- +
-  __attribute__((noreturn))
-  void
-  halt_all_cpus(boolean_t reboot)
--@@ -918,6 +921,9 @@ halt_all_cpus(boolean_t reboot)
-+@@ -918,6 +922,10 @@ halt_all_cpus(boolean_t reboot)
-  		printf("CPU halted\n");
-  		PEHaltRestart(kPEHaltCPU);
-  	}
--+	/* No platform driver powers the machine off: hand control (and the log) back to the loader. */
-++	/* Board-specific power-off / restart (e.g. Pixel 7a PSCI + PMIC SMPL/WTSR); falls through to loader_return. */
- +	hakios_adreno_stop();
-++	hakios_platform_halt(reboot);
- +	loader_return();
-  	while (1) {
-  		;
-  	}
--@@ -1140,6 +1146,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
-+@@ -1140,6 +1148,61 @@ ml_read_chip_revision(unsigned int *rev __unused)
-  #endif
-  }
-  
-@@ -1668,7 +1670,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
- diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
- --- a/osfmk/arm64/start.s
- +++ b/osfmk/arm64/start.s
--@@ -126,6 +126,27 @@ LEXT(LowResetVectorBase)
-+@@ -126,6 +126,67 @@ LEXT(LowResetVectorBase)
-  	.globl EXT(reset_vector)
-  LEXT(reset_vector)
-  	// Preserve x0 for start_first_cpu, if called
-@@ -1681,6 +1683,46 @@ diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
- +	 * that is not for this core to do.
- +	 */
- +	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
-++	/*
-++	 * Firmware that starts a core in EL2 (Exynos / Tensor gs201: PSCI CPU_ON from a kernel the
-++	 * boot loader put in EL1 still comes up in EL2): drop to EL1 before touching EL1 state.
-++	 */
-++	mrs		x0, CurrentEL
-++	cmp		x0, #0x8
-++	b.ne	Lreset_in_el1
-++	mov		x0, #0x80000000						// HCR_EL2.RW: AArch64 EL1, no stage 2, no traps
-++	msr		HCR_EL2, x0
-++	mov		x0, #3								// CNTHCTL_EL2: EL1PCTEN | EL1PCEN
-++	msr		CNTHCTL_EL2, x0
-++	msr		CNTVOFF_EL2, xzr
-++	mov		x0, #0x33ff							// CPTR_EL2: no FP/SIMD trap
-++	msr		CPTR_EL2, x0
-++	msr		HSTR_EL2, xzr
-++	msr		VTTBR_EL2, xzr
-++	mrs		x0, MIDR_EL1
-++	msr		VPIDR_EL2, x0
-++	mrs		x0, MPIDR_EL1
-++	msr		VMPIDR_EL2, x0
-++	mrs		x0, S3_4_C12_C9_5					// ICC_SRE_EL2
-++	orr		x0, x0, #0x1						// SRE
-++	orr		x0, x0, #0x8						// Enable: EL1 may use GIC system registers
-++	msr		S3_4_C12_C9_5, x0
-++	isb
-++	MOV64	x0, 0x30D00800
-++	msr		SCTLR_EL1, x0
-++	mov		x0, #0x300000						// CPACR_EL1.FPEN
-++	msr		CPACR_EL1, x0
-++	isb
-++	ic		iallu
-++	tlbi	alle1
-++	dsb		sy
-++	isb
-++	mov		x0, #0x3c5							// EL1h, DAIF masked
-++	msr		SPSR_EL2, x0
-++	adr		x0, Lreset_in_el1
-++	msr		ELR_EL2, x0
-++	eret
-++Lreset_in_el1:
- +	adrp	x0, EXT(LowSecondaryExceptionVectorBase)@page
- +	add		x0, x0, EXT(LowSecondaryExceptionVectorBase)@pageoff
- +	msr		VBAR_EL1, x0
-diff --git a/tools/apfs/mkapfs.py b/tools/apfs/mkapfs.py
-index 92b7ea8..c338c9d 100755
---- a/tools/apfs/mkapfs.py
-+++ b/tools/apfs/mkapfs.py
-@@ -328,11 +328,32 @@ class Volume:
-         for node in files:
-             node.size = os.path.getsize(node.source)
-         forks = iter(())
-+        pool = None
-         if self.compress:
--            # compressed by as many processes as there are processors, taken in the files' order
--            pool = concurrent.futures.ProcessPoolExecutor()
--            forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
--                             chunksize=16)
-+            # Bounded in-flight window to avoid buffering gigabytes of compressed dyld subcaches in RAM (OOM on WSL)
-+            import collections
-+            max_w = min(4, os.cpu_count() or 1)
-+            pool = concurrent.futures.ProcessPoolExecutor(max_workers=max_w)
-+            to_compress = [n.source for n in files if n.size > 0 and not self.is_plain(n)]
-+            def bounded_forks():
-+                it = iter(to_compress)
-+                pending = collections.deque()
-+                for _ in range(max_w * 2):
-+                    try:
-+                        p = next(it)
-+                    except StopIteration:
-+                        break
-+                    pending.append(pool.submit(compressed_fork, p))
-+                while pending:
-+                    fut = pending.popleft()
-+                    res = fut.result()
-+                    try:
-+                        p = next(it)
-+                        pending.append(pool.submit(compressed_fork, p))
-+                    except StopIteration:
-+                        pass
-+                    yield res
-+            forks = bounded_forks()
-         for node in files:
-             if node.size == 0:
-                 continue
-diff --git a/userland/userland/src/net_test.m b/userland/userland/src/net_test.m
-index 9b75327..537754d 100644
---- a/userland/userland/src/net_test.m
-+++ b/userland/userland/src/net_test.m
-@@ -502,25 +502,40 @@ wifi(void)
- 	char arguments[1024] = "";
- 	size_t size = sizeof(arguments) - 1;
- 	double start = seconds();
--	bool wanted = false, there = false;
-+	bool wifi_wanted = false, usbnet_wanted = false, there = false;
- 
- 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
- 		return;
- 	}
- 	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
--		wanted |= strcmp(word, "wifi=1") == 0;
-+		wifi_wanted |= (strncmp(word, "wifi=", 5) == 0 && atoi(word + 5) > 0);
-+		usbnet_wanted |= strcmp(word, "usb_net=1") == 0;
- 	}
--	if (!wanted) {
-+	if (!wifi_wanted && !usbnet_wanted) {
- 		return;
- 	}
- 	while (!(there = if_nametoindex("en0") != 0) && seconds() - start < 120) {
- 		usleep(500000);
- 	}
- 	if (!there) {
--		printf("net_test: wifi: no en0 after %.0f s: the radio has not come up\n", seconds() - start);
-+		printf("net_test: wifi: no en0 after %.0f s: the interface has not come up\n", seconds() - start);
- 		return;
- 	}
- 	printf("net_test: wifi: en0 is there after %.1f s\n", seconds() - start);
-+	if (usbnet_wanted && !wifi_wanted) {
-+		/* usb_net=1 attaches en0 without BoardWLAN IOKit objects: wait for configd's IPConfiguration and start DHCP */
-+		for (int t = 0; t < 60; t++) {
-+			mach_port_t server = MACH_PORT_NULL;
-+			if (bootstrap_look_up(bootstrap_port, "com.apple.network.IPConfiguration", &server) == KERN_SUCCESS) {
-+				mach_port_deallocate(mach_task_self(), server);
-+				break;
-+			}
-+			usleep(500000);
-+		}
-+		printf("net_test: usb_net: asking configd IPConfiguration for DHCP on en0 after %.1f s\n", seconds() - start);
-+		dhcp("en0");
-+		return;
-+	}
- 	for (;;) {
- 		SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
- 		NSArray *keys = session ? CFBridgingRelease(SCDynamicStoreCopyKeyList(session, CFSTR("Setup:/Network/Service/[^/]+/Interface"))) : nil;
