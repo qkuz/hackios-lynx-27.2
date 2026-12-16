@@ -6,7 +6,16 @@ import argparse, pathlib, struct, subprocess, sys, tempfile, zlib
 LOADER_OFF, PAYLOAD_OFF, TEXT_END = 0x10000, 0x200000, 0x21b0000
 a = argparse.ArgumentParser(); a.add_argument('stock_boot'); a.add_argument('raw_kernel'); a.add_argument('loader'); a.add_argument('out'); a.add_argument('--gspe'); a.add_argument('--rd'); a.add_argument('--cmd', default='')
 a = a.parse_args()
-stock = pathlib.Path(a.stock_boot).read_bytes(); raw = pathlib.Path(a.raw_kernel).read_bytes(); ld = pathlib.Path(a.loader).read_bytes()
+stock = pathlib.Path(a.stock_boot).read_bytes(); ld = pathlib.Path(a.loader).read_bytes()
+if a.raw_kernel in ('-', 'auto'):
+    ksize = struct.unpack_from('<I', stock, 8)[0]
+    with tempfile.TemporaryDirectory() as t:
+        lz, rp = pathlib.Path(t, 'k.lz4'), pathlib.Path(t, 'Image')
+        lz.write_bytes(stock[4096:4096 + ksize])
+        subprocess.run(['lz4', '-d', '-q', str(lz), str(rp)], check=True)
+        raw = rp.read_bytes()
+else:
+    raw = pathlib.Path(a.raw_kernel).read_bytes()
 if raw[:2] != b'MZ' or raw[56:60] != b'ARMd': sys.exit('not an arm64 Image')
 if LOADER_OFF + len(ld) > PAYLOAD_OFF: sys.exit('loader too big')
 k = bytearray(raw); k[LOADER_OFF:LOADER_OFF + len(ld)] = ld

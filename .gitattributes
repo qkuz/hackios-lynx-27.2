@@ -1,0 +1,14 @@
+* text=auto
+*.patch text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.m text eol=lf
+*.S text eol=lf
+*.ld text eol=lf
+*.entitlements text eol=lf
+*.args text eol=lf
+*.bat text eol=crlf

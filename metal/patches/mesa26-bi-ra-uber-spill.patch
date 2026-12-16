@@ -1,0 +1,171 @@
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -602,18 +602,14 @@
+ 
+ /* If register allocation fails, find the best spill node */
+ 
+-static signed
+-bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
++static unsigned
++bi_choose_spill_nodes(bi_context *ctx, struct lcra_state *l, signed *out, unsigned max_nodes)
+ {
+-   /* Pick a node satisfying bi_spill_register's preconditions */
++   /* Pick up to max_nodes nodes satisfying bi_spill_register's preconditions */
+    BITSET_WORD *no_spill = BITSET_CALLOC(l->node_count);
+ 
+    bi_foreach_instr_global(ctx, ins) {
+       bi_foreach_dest(ins, d) {
+-         /* Don't allow spilling coverage mask writes because the
+-          * register preload logic assumes it will stay in the
+-          * cumulative coverage reg. This could be optimized.
+-          */
+          if (ins->no_spill || ins->op == BI_OPCODE_ATEST ||
+              ins->op == BI_OPCODE_ZS_EMIT ||
+              (ins->op == BI_OPCODE_MOV_I32 &&
+@@ -625,52 +621,62 @@
+       }
+    }
+ 
+-   unsigned best_benefit = 0;
+-   signed best_node = -1;
++   unsigned best_benefit[16] = { 0 };
++   signed best_node[16];
++   unsigned limit = max_nodes < 16 ? max_nodes : 16;
++   for (unsigned k = 0; k < limit; k++)
++      best_node[k] = -1;
+ 
+    if (nodearray_is_sparse(&l->linear[l->spill_node])) {
+       nodearray_sparse_foreach(&l->linear[l->spill_node], elem) {
+          unsigned i = nodearray_sparse_key(elem);
+          unsigned constraint = nodearray_sparse_value(elem);
+ 
+-         /* Only spill nodes that interfere with the node failing
+-          * register allocation. It's pointless to spill anything else */
+-         if (!constraint)
+-            continue;
+-
+-         if (BITSET_TEST(no_spill, i))
++         if (!constraint || BITSET_TEST(no_spill, i))
+             continue;
+ 
+          unsigned benefit = lcra_count_constraints(l, i);
+-
+-         if (benefit > best_benefit) {
+-            best_benefit = benefit;
+-            best_node = i;
++         for (unsigned k = 0; k < limit; k++) {
++            if (benefit > best_benefit[k]) {
++               for (unsigned m = limit - 1; m > k; m--) {
++                  best_benefit[m] = best_benefit[m - 1];
++                  best_node[m] = best_node[m - 1];
++               }
++               best_benefit[k] = benefit;
++               best_node[k] = (signed)i;
++               break;
++            }
+          }
+       }
+    } else {
+       nodearray_value *row = l->linear[l->spill_node].dense;
+ 
+       for (unsigned i = 0; i < l->node_count; ++i) {
+-         /* Only spill nodes that interfere with the node failing
+-          * register allocation. It's pointless to spill anything else */
+-         if (!row[i])
+-            continue;
+-
+-         if (BITSET_TEST(no_spill, i))
++         if (!row[i] || BITSET_TEST(no_spill, i))
+             continue;
+ 
+          unsigned benefit = lcra_count_constraints(l, i);
+-
+-         if (benefit > best_benefit) {
+-            best_benefit = benefit;
+-            best_node = i;
++         for (unsigned k = 0; k < limit; k++) {
++            if (benefit > best_benefit[k]) {
++               for (unsigned m = limit - 1; m > k; m--) {
++                  best_benefit[m] = best_benefit[m - 1];
++                  best_node[m] = best_node[m - 1];
++               }
++               best_benefit[k] = benefit;
++               best_node[k] = (signed)i;
++               break;
++            }
+          }
+       }
+    }
+ 
+    free(no_spill);
+-   return best_node;
++   unsigned found = 0;
++   for (unsigned k = 0; k < limit; k++) {
++      if (best_node[k] != -1)
++         out[found++] = best_node[k];
++   }
++   return found;
+ }
+ 
+ static unsigned
+@@ -1239,7 +1245,11 @@
+     * since register allocation can spill too, but RA is really slow
+     * so the closer we get to having enough registers free, the better
+     */
+-   if (!(bifrost_debug & BIFROST_DBG_NOSSARA)) {
++   /* Huge uber shaders (>8192 SSA nodes): bi_spill_ssa allocates O(blocks * nodes)
++    * bitsets and takes 20-60s while still falling back to LCRA spilling; skip it and
++    * let batch LCRA spilling below handle them in 2-4 iterations. */
++   const bool huge_shader = ctx->ssa_alloc > 8192;
++   if (!(bifrost_debug & BIFROST_DBG_NOSSARA) && !huge_shader) {
+       unsigned regs_to_use =
+          ((bifrost_debug & BIFROST_DBG_SPILL) && !ctx->inputs->is_blend) ? 16 : BI_MAX_REGS;
+       bool verbose = bifrost_debug & BIFROST_DBG_VERBOSE;
+@@ -1278,7 +1288,7 @@
+    squeeze_index(ctx);
+ 
+    /* Try with reduced register pressure to improve thread count */
+-   if (ctx->arch >= 7) {
++   if (ctx->arch >= 7 && !huge_shader) {
+       l = bi_allocate_registers(ctx, &success, false);
+ 
+       if (success) {
+@@ -1296,17 +1306,21 @@
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
+       } else {
+-         signed spill_node = bi_choose_spill_node(ctx, l);
++         signed spill_nodes[16];
++         unsigned batch = huge_shader ? 8 : 1;
++         unsigned n_spill = bi_choose_spill_nodes(ctx, l, spill_nodes, batch);
+ 
+-         if (spill_node == -1)
++         if (n_spill == 0)
+             UNREACHABLE("Failed to choose spill node\n");
+ 
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+-         spill_count =
+-            bi_spill_register(ctx, bi_get_index(spill_node), spill_count,
+-                              bi_get_index(l->spill_node));
++         for (unsigned s = 0; s < n_spill; s++) {
++            spill_count =
++               bi_spill_register(ctx, bi_get_index(spill_nodes[s]), spill_count,
++                                 bi_get_index(l->spill_node));
++         }
+ 
+          lcra_free(l);
+          l = NULL;
+@@ -1317,7 +1331,10 @@
+       }
+    }
+ 
+-   ctx->spill_cost = compute_spill_cost(ctx);
++   ctx->spill_cost =
++      (bifrost_debug & (BIFROST_DBG_SHADERDB | BIFROST_DBG_STATSFULL))
++         ? compute_spill_cost(ctx)
++         : 0;
+ 
+    assert(success);
+    assert(l != NULL);

@@ -172,6 +172,29 @@ index 9a37cf9..a424ae1 100644
  	trace_key("copy", which, (CFTypeRef)key, (CFTypeRef)theirs);
  	return theirs;
  }
+diff --git a/components/metal/plugin/Makefile b/components/metal/plugin/Makefile
+index eb69801..9a562f9 100644
+--- a/components/metal/plugin/Makefile
++++ b/components/metal/plugin/Makefile
+@@ -60,7 +60,7 @@ CORE      = src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.
+ HOST      = $(CORE) src/fake_gpu.cpp
+ TESTS     = $(wildcard tests/*_test.cpp) tests/main.cpp
+ 
+-.PHONY: test tsan asan check ios darwin clean sweep
++.PHONY: test tsan asan check ios ios-mali darwin clean sweep
+ 
+ # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
+ $(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp plugin/ca_paths.c plugin/ca_paths.h \
+@@ -95,6 +95,9 @@ check: test
+ # (the probe compiles in the fixtures as they are in the repository; a host build of Mesa is needed only to make them again)
+ ios: out/ios/libhakios-metal.a out/ios/hakios-metal-probe
+ 
++ios-mali:
++	../../../darwin/userland/metal-mali.sh
++
+ darwin: ios
+ 
+ # with MESA=1 the compiler goes to the phone too, against the iOS build of Mesa's libraries (IOS_MESA_BUILD, tools/compiler.mk)
 diff --git a/components/metal/plugin/include/hakios-metal/hakios_metal.h b/components/metal/plugin/include/hakios-metal/hakios_metal.h
 index 8bd45bf..b92f2ab 100644
 --- a/components/metal/plugin/include/hakios-metal/hakios_metal.h
@@ -194,10 +217,418 @@ index 8bd45bf..b92f2ab 100644
  /* the colour attachments a draw of PROGRAM writes, as a mask: those its fragment function writes ([[color(n)]]) with a
   * write mask that lets something through (as hakios_metal_program_set_blend_at left it) */
 diff --git a/components/metal/plugin/plugin/HakiosMetalCA.m b/components/metal/plugin/plugin/HakiosMetalCA.m
-index 27219cb..18efead 100644
+index 27219cb..0415aa9 100644
 --- a/components/metal/plugin/plugin/HakiosMetalCA.m
 +++ b/components/metal/plugin/plugin/HakiosMetalCA.m
-@@ -4485,6 +4485,9 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
+@@ -100,6 +100,8 @@
+ #include <mach-o/dyld.h>
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
++#include <os/log.h>
++#include <signal.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -152,6 +154,7 @@ hm_print(const char *fmt, ...)
+ 		}
+ 		hm_print_fd = fd;
+ 		(void)!write(fd, line, strlen(line));
++		os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_DEFAULT, "%{public}s", line);
+ 	}
+ }
+ 
+@@ -2646,6 +2649,76 @@ hm_dump_refused(const char *label, id function)
+ 	hm_dump_function(label, function, "metal_dump=refused", NULL, 0);
+ }
+ 
++/*
++ * Reflection for [[stitchable]] (MTLFunctionTypeVisible) functions, parsed directly from the function's own
++ * AIRR Flatbuffer (-[_MTLFunctionInternal reflectionData]). Because HakiosMetalDevice has no Apple MTLCompiler,
++ * -[_MTLFunctionInternal initializeStitchableFunctionMetadata] leaves _returnType and _arguments nil, causing
++ * CoreImage's CIKL/Metal stitchable loader (+[CIKernel kernelsWithString:] and PhotoImaging's hueChromaKernels
++ * in PhotosPosterProvider) to trap on a mismatched argument count.
++ */
++@interface HakiosStitchType : MTLType {
++@public
++	MTLDataType _dataType;
++	NSString *_typeName;
++	NSArray *_members;
++}
++@end
++
++@implementation HakiosStitchType
++- (void)dealloc
++{
++	[_typeName release];
++	[_members release];
++	[super dealloc];
++}
++- (MTLDataType)dataType { return _dataType; }
++- (NSString *)typeName { return _typeName; }
++- (NSArray *)members { return _members; }
++@end
++
++@interface HakiosStitchMember : MTLStructMember {
++@public
++	NSString *_name;
++	NSUInteger _offset;
++	MTLDataType _dataType;
++}
++@end
++
++@implementation HakiosStitchMember
++- (void)dealloc
++{
++	[_name release];
++	[super dealloc];
++}
++- (NSString *)name { return _name; }
++- (NSUInteger)offset { return _offset; }
++- (MTLDataType)dataType { return _dataType; }
++@end
++
++@interface HakiosStitchArgument : NSObject {
++@public
++	NSString *_name;
++	NSUInteger _type;
++	NSUInteger _index;
++	HakiosStitchType *_desc;
++}
++@end
++
++@implementation HakiosStitchArgument
++- (void)dealloc
++{
++	[_name release];
++	[_desc release];
++	[super dealloc];
++}
++- (NSString *)name { return _name; }
++- (NSUInteger)type { return _type; }
++- (NSUInteger)index { return _index; }
++- (id)dataTypeDescription { return _desc; }
++- (MTLDataType)dataType { return _desc != nil ? _desc->_dataType : MTLDataTypeNone; }
++- (BOOL)isActive { return YES; }
++@end
++
+ @implementation HakiosMetalDevice
+ 
+ /* Declared at +load because Metal loads this bundle and is therefore already in the process; -initWithAcceleratorPort:
+@@ -2703,6 +2776,286 @@ hm_function_argument_encoder(id function, NSUInteger index)
+ 	return encoder;
+ }
+ 
++static uint16_t
++hm_fb_u16(const uint8_t *b, size_t o)
++{
++	return (uint16_t)(b[o] | ((uint16_t)b[o + 1] << 8));
++}
++
++static uint32_t
++hm_fb_u32(const uint8_t *b, size_t o)
++{
++	return (uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) | ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24);
++}
++
++static size_t
++hm_fb_field(const uint8_t *b, size_t len, size_t tbl, int idx)
++{
++	if (tbl == 0 || tbl + 4 > len) return 0;
++	int32_t voff = (int32_t)hm_fb_u32(b, tbl);
++	int64_t vt_s = (int64_t)tbl - (int64_t)voff;
++	if (vt_s < 0 || (size_t)vt_s + 4 > len) return 0;
++	size_t vt = (size_t)vt_s;
++	uint16_t vlen = hm_fb_u16(b, vt);
++	size_t fpos = vt + 4 + (size_t)idx * 2;
++	if (fpos + 2 > vt + vlen || fpos + 2 > len) return 0;
++	uint16_t off = hm_fb_u16(b, fpos);
++	return (off != 0 && tbl + off < len) ? tbl + off : 0;
++}
++
++static int
++hm_fb_nfields(const uint8_t *b, size_t len, size_t tbl)
++{
++	if (tbl == 0 || tbl + 4 > len) return 0;
++	int32_t voff = (int32_t)hm_fb_u32(b, tbl);
++	int64_t vt_s = (int64_t)tbl - (int64_t)voff;
++	if (vt_s < 0 || (size_t)vt_s + 4 > len) return 0;
++	uint16_t vlen = hm_fb_u16(b, (size_t)vt_s);
++	return vlen >= 4 ? (int)((vlen - 4) / 2) : 0;
++}
++
++static const char *
++hm_fb_str(const uint8_t *b, size_t len, size_t f)
++{
++	if (f == 0 || f + 4 > len) return NULL;
++	size_t s = f + hm_fb_u32(b, f);
++	if (s + 4 > len) return NULL;
++	uint32_t slen = hm_fb_u32(b, s);
++	if (s + 4 + slen >= len) return NULL;
++	return (const char *)(b + s + 4);
++}
++
++static void
++hm_airr_node(const uint8_t *b, size_t len, size_t vec, uint32_t cnt, uint32_t idx, uint8_t *tag_out, size_t *sub_out, int *nf_out)
++{
++	*tag_out = 0;
++	*sub_out = 0;
++	if (nf_out != NULL) *nf_out = 0;
++	if (idx >= cnt) return;
++	size_t eo = vec + 4 + (size_t)idx * 4;
++	if (eo + 4 > len) return;
++	size_t w = eo + hm_fb_u32(b, eo);
++	size_t tf = hm_fb_field(b, len, w, 0);
++	size_t sf = hm_fb_field(b, len, w, 1);
++	*tag_out = tf != 0 ? b[tf] : 0;
++	if (sf != 0 && sf + 4 <= len) {
++		size_t sub = sf + hm_fb_u32(b, sf);
++		if (sub < len) {
++			*sub_out = sub;
++			if (nf_out != NULL) *nf_out = hm_fb_nfields(b, len, sub);
++		}
++	}
++}
++
++static MTLDataType
++hm_airr_scalar_to_mtl(uint8_t tag, uint32_t vec_n, uint32_t cols, uint32_t rows)
++{
++	if (cols > 0 && rows > 0) {
++		if (tag == 14) {
++			if (cols == 2 && rows == 2) return MTLDataTypeFloat2x2;
++			if (cols == 2 && rows == 3) return MTLDataTypeFloat2x3;
++			if (cols == 2 && rows == 4) return MTLDataTypeFloat2x4;
++			if (cols == 3 && rows == 2) return MTLDataTypeFloat3x2;
++			if (cols == 3 && rows == 3) return MTLDataTypeFloat3x3;
++			if (cols == 3 && rows == 4) return MTLDataTypeFloat3x4;
++			if (cols == 4 && rows == 2) return MTLDataTypeFloat4x2;
++			if (cols == 4 && rows == 3) return MTLDataTypeFloat4x3;
++			if (cols == 4 && rows == 4) return MTLDataTypeFloat4x4;
++		} else if (tag == 13) {
++			if (cols == 2 && rows == 2) return MTLDataTypeHalf2x2;
++			if (cols == 2 && rows == 3) return MTLDataTypeHalf2x3;
++			if (cols == 2 && rows == 4) return MTLDataTypeHalf2x4;
++			if (cols == 3 && rows == 2) return MTLDataTypeHalf3x2;
++			if (cols == 3 && rows == 3) return MTLDataTypeHalf3x3;
++			if (cols == 3 && rows == 4) return MTLDataTypeHalf3x4;
++			if (cols == 4 && rows == 2) return MTLDataTypeHalf4x2;
++			if (cols == 4 && rows == 3) return MTLDataTypeHalf4x3;
++			if (cols == 4 && rows == 4) return MTLDataTypeHalf4x4;
++		}
++		return MTLDataTypeNone;
++	}
++	switch (tag) {
++	case 2: return vec_n == 1 ? MTLDataTypeBool : vec_n == 2 ? MTLDataTypeBool2 : vec_n == 3 ? MTLDataTypeBool3 : MTLDataTypeBool4;
++	case 3: return vec_n == 1 ? MTLDataTypeChar : vec_n == 2 ? MTLDataTypeChar2 : vec_n == 3 ? MTLDataTypeChar3 : MTLDataTypeChar4;
++	case 4: return vec_n == 1 ? MTLDataTypeUChar : vec_n == 2 ? MTLDataTypeUChar2 : vec_n == 3 ? MTLDataTypeUChar3 : MTLDataTypeUChar4;
++	case 5: return vec_n == 1 ? MTLDataTypeShort : vec_n == 2 ? MTLDataTypeShort2 : vec_n == 3 ? MTLDataTypeShort3 : MTLDataTypeShort4;
++	case 6: return vec_n == 1 ? MTLDataTypeUShort : vec_n == 2 ? MTLDataTypeUShort2 : vec_n == 3 ? MTLDataTypeUShort3 : MTLDataTypeUShort4;
++	case 7: return vec_n == 1 ? MTLDataTypeInt : vec_n == 2 ? MTLDataTypeInt2 : vec_n == 3 ? MTLDataTypeInt3 : MTLDataTypeInt4;
++	case 8: return vec_n == 1 ? MTLDataTypeUInt : vec_n == 2 ? MTLDataTypeUInt2 : vec_n == 3 ? MTLDataTypeUInt3 : MTLDataTypeUInt4;
++	case 13: return vec_n == 1 ? MTLDataTypeHalf : vec_n == 2 ? MTLDataTypeHalf2 : vec_n == 3 ? MTLDataTypeHalf3 : MTLDataTypeHalf4;
++	case 14: return vec_n == 1 ? MTLDataTypeFloat : vec_n == 2 ? MTLDataTypeFloat2 : vec_n == 3 ? MTLDataTypeFloat3 : MTLDataTypeFloat4;
++	default: return MTLDataTypeNone;
++	}
++}
++
++/* Returns a +1 retained HakiosStitchType. */
++static HakiosStitchType *
++hm_airr_parse_type(const uint8_t *b, size_t len, size_t vec, uint32_t cnt, uint32_t idx, int depth)
++{
++	HakiosStitchType *t = [[HakiosStitchType alloc] init];
++	if (depth > 8) return t;
++	uint8_t tag = 0;
++	size_t sub = 0;
++	int nf = 0;
++	hm_airr_node(b, len, vec, cnt, idx, &tag, &sub, &nf);
++	if (sub == 0) return t;
++	if (tag >= 2 && tag <= 14 && nf == 0) {
++		t->_dataType = hm_airr_scalar_to_mtl(tag, 1, 0, 0);
++	} else if (tag == 4 && nf >= 3) {
++		t->_dataType = MTLDataTypeTexture;
++	} else if (tag == 17) {
++		size_t f3 = hm_fb_field(b, len, sub, 3);
++		size_t f4 = hm_fb_field(b, len, sub, 4);
++		uint32_t eidx = (f3 != 0 && f3 + 4 <= len) ? hm_fb_u32(b, f3) : 0;
++		uint32_t en = (f4 != 0 && f4 + 4 <= len) ? hm_fb_u32(b, f4) : 1;
++		uint8_t etag = 0;
++		size_t esub = 0;
++		hm_airr_node(b, len, vec, cnt, eidx, &etag, &esub, NULL);
++		t->_dataType = hm_airr_scalar_to_mtl(etag, en, 0, 0);
++	} else if (tag == 18) {
++		t->_dataType = MTLDataTypeSampler;
++	} else if (tag == 19) {
++		size_t f3 = hm_fb_field(b, len, sub, 3);
++		size_t f4 = hm_fb_field(b, len, sub, 4);
++		size_t f5 = hm_fb_field(b, len, sub, 5);
++		uint32_t eidx = (f3 != 0 && f3 + 4 <= len) ? hm_fb_u32(b, f3) : 0;
++		uint32_t cols = (f4 != 0 && f4 + 4 <= len) ? hm_fb_u32(b, f4) : 0;
++		uint32_t rows = (f5 != 0 && f5 + 4 <= len) ? hm_fb_u32(b, f5) : 0;
++		uint8_t etag = 0;
++		size_t esub = 0;
++		hm_airr_node(b, len, vec, cnt, eidx, &etag, &esub, NULL);
++		t->_dataType = hm_airr_scalar_to_mtl(etag, 1, cols, rows);
++	} else if (tag == 22) {
++		t->_dataType = MTLDataTypePointer;
++	} else if (tag == 28) {
++		t->_dataType = MTLDataTypeStruct;
++		size_t f3 = hm_fb_field(b, len, sub, 3);
++		const char *sn = hm_fb_str(b, len, f3);
++		t->_typeName = sn != NULL ? [[NSString alloc] initWithUTF8String:sn] : @"";
++		size_t f4 = hm_fb_field(b, len, sub, 4);
++		NSMutableArray *mems = [[NSMutableArray alloc] init];
++		if (f4 != 0 && f4 + 4 <= len) {
++			size_t fv = f4 + hm_fb_u32(b, f4);
++			if (fv + 4 <= len) {
++				uint32_t fc = hm_fb_u32(b, fv);
++				for (uint32_t j = 0; j < fc && fv + 4 + (size_t)(j + 1) * 4 <= len; j++) {
++					uint32_t midx = hm_fb_u32(b, fv + 4 + (size_t)j * 4);
++					uint8_t mtag = 0;
++					size_t msub = 0;
++					hm_airr_node(b, len, vec, cnt, midx, &mtag, &msub, NULL);
++					if (mtag == 27 && msub != 0) {
++						HakiosStitchMember *m = [[HakiosStitchMember alloc] init];
++						size_t mf0 = hm_fb_field(b, len, msub, 0);
++						size_t mf2 = hm_fb_field(b, len, msub, 2);
++						size_t mf3 = hm_fb_field(b, len, msub, 3);
++						m->_offset = (mf0 != 0 && mf0 + 4 <= len) ? hm_fb_u32(b, mf0) : 0;
++						const char *mn = hm_fb_str(b, len, mf3);
++						m->_name = mn != NULL ? [[NSString alloc] initWithUTF8String:mn] : @"";
++						if (mf2 != 0 && mf2 + 4 <= len) {
++							HakiosStitchType *mt = hm_airr_parse_type(b, len, vec, cnt, hm_fb_u32(b, mf2), depth + 1);
++							m->_dataType = mt->_dataType;
++							[mt release];
++						}
++						[mems addObject:m];
++						[m release];
++					}
++				}
++			}
++		}
++		t->_members = mems;
++	}
++	return t;
++}
++
++static const char hm_stitch_done_key;
++
++static void
++hm_populate_stitchable_metadata(id fn)
++{
++	if (fn == nil) return;
++	if (objc_getAssociatedObject(fn, &hm_stitch_done_key) != nil) return;
++	objc_setAssociatedObject(fn, &hm_stitch_done_key, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
++
++	SEL reflSel = sel_getUid("reflectionData");
++	SEL setRetSel = sel_getUid("setReturnType:");
++	SEL setArgSel = sel_getUid("setArguments:");
++	if (![fn respondsToSelector:reflSel] || ![fn respondsToSelector:setRetSel] || ![fn respondsToSelector:setArgSel]) return;
++
++	dispatch_data_t rd = ((dispatch_data_t (*)(id, SEL))objc_msgSend)(fn, reflSel);
++	if (rd == NULL) return;
++
++	const void *buf = NULL;
++	size_t len = 0;
++	dispatch_data_t contig = dispatch_data_create_map(rd, &buf, &len);
++	if (contig == NULL) return;
++
++	const uint8_t *b = (const uint8_t *)buf;
++	if (len >= 16 && memcmp(b + 4, "AIRR", 4) == 0) {
++		size_t root = hm_fb_u32(b, 0);
++		size_t f1 = hm_fb_field(b, len, root, 1);
++		if (f1 != 0 && f1 + 4 <= len) {
++			size_t vec = f1 + hm_fb_u32(b, f1);
++			if (vec + 4 <= len) {
++				uint32_t cnt = hm_fb_u32(b, vec);
++				NSString *nameObj = [(id<MTLFunction>)fn name];
++				const char *want = nameObj != nil ? [nameObj UTF8String] : NULL;
++				for (uint32_t i = 0; i < cnt && want != NULL; i++) {
++					uint8_t tag = 0;
++					size_t sub = 0;
++					int nf = 0;
++					hm_airr_node(b, len, vec, cnt, i, &tag, &sub, &nf);
++					if (tag != 4 || sub == 0 || nf != 2) continue;
++					size_t namef = hm_fb_field(b, len, sub, 0);
++					const char *fname = hm_fb_str(b, len, namef);
++					if (fname == NULL || strcmp(fname, want) != 0) continue;
++					size_t sigf = hm_fb_field(b, len, sub, 1);
++					if (sigf == 0 || sigf + 4 > len) break;
++					size_t sig = sigf + hm_fb_u32(b, sigf);
++					size_t rtf = hm_fb_field(b, len, sig, 0);
++					size_t af = hm_fb_field(b, len, sig, 1);
++					HakiosStitchType *rt = (rtf != 0 && rtf + 4 <= len)
++						? hm_airr_parse_type(b, len, vec, cnt, hm_fb_u32(b, rtf), 0)
++						: [[HakiosStitchType alloc] init];
++					NSMutableArray *args = [[NSMutableArray alloc] init];
++					if (af != 0 && af + 4 <= len) {
++						size_t av = af + hm_fb_u32(b, af);
++						if (av + 4 <= len) {
++							uint32_t ac = hm_fb_u32(b, av);
++							for (uint32_t j = 0; j < ac && av + 4 + (size_t)(j + 1) * 4 <= len; j++) {
++								uint32_t aidx = hm_fb_u32(b, av + 4 + (size_t)j * 4);
++								uint8_t atag = 0;
++								size_t asub = 0;
++								int anf_cnt = 0;
++								hm_airr_node(b, len, vec, cnt, aidx, &atag, &asub, &anf_cnt);
++								if (atag == 2 && asub != 0 && anf_cnt >= 2) {
++									size_t atf = hm_fb_field(b, len, asub, 0);
++									size_t anf = hm_fb_field(b, len, asub, 1);
++									HakiosStitchArgument *arg = [[HakiosStitchArgument alloc] init];
++									const char *an = hm_fb_str(b, len, anf);
++									arg->_name = an != NULL ? [[NSString alloc] initWithUTF8String:an] : @"";
++									arg->_index = j;
++									arg->_desc = (atf != 0 && atf + 4 <= len)
++										? hm_airr_parse_type(b, len, vec, cnt, hm_fb_u32(b, atf), 0)
++										: [[HakiosStitchType alloc] init];
++									arg->_type = (arg->_desc->_dataType == MTLDataTypeTexture) ? 2 : 28;
++									[args addObject:arg];
++									[arg release];
++								}
++							}
++						}
++					}
++					((void (*)(id, SEL, id))objc_msgSend)(fn, setRetSel, rt);
++					((void (*)(id, SEL, id))objc_msgSend)(fn, setArgSel, args);
++					[rt release];
++					[args release];
++					break;
++				}
++			}
++		}
++	}
++	dispatch_release(contig);
++}
++
+ /*
+  * MTLFunction's -newArgumentEncoderWithBufferIndex: (and its reflection: form), for functions of this device. Metal's
+  * own builds the encoder from the reflection Apple's GPU compiler writes beside a function; no function here has any,
+@@ -2742,6 +3095,17 @@ hm_functions_encode_from_metadata(void)
+ 				return hm_function_argument_encoder(self, index);
+ 			}));
+ 		}
++		Class ci = objc_getClass("_MTLFunctionInternal");
++		SEL initStitch = sel_getUid("initializeStitchableFunctionMetadata");
++		if (ci != Nil && (m = class_getInstanceMethod(ci, initStitch)) != NULL) {
++			void (*original)(id, SEL) = (void (*)(id, SEL))method_getImplementation(m);
++			method_setImplementation(m, imp_implementationWithBlock(^(id self) {
++				original(self, initStitch);
++				if ([[(id<MTLFunction>)self device] isKindOfClass:[HakiosMetalDevice class]]) {
++					hm_populate_stitchable_metadata(self);
++				}
++			}));
++		}
+ 	});
+ }
+ 
+@@ -3002,7 +3366,7 @@ hm_m2v_missing(const char *class, const char *selector)
+  * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
+  * With the device the text is there from the first frames (with the static groups off: -[HakiosMetalCommandBuffer initWithHakiosQueue:]).
+  */
+-#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default"
++#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default,MediaRemoteUI,PhotosPosterProvider"
+ 
+ /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
+ static bool
+@@ -4485,6 +4849,9 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
  	{
  		MTLRenderPipelineColorAttachmentDescriptor *c0 = [[descriptor colorAttachments] objectAtIndexedSubscript:0];
  
@@ -207,7 +638,7 @@ index 27219cb..18efead 100644
  		hakios_metal_program_set_blend(program, [c0 isBlendingEnabled] ? 1 : 0, (unsigned)[c0 rgbBlendOperation], (unsigned)[c0 alphaBlendOperation],
  					       (unsigned)[c0 sourceRGBBlendFactor], (unsigned)[c0 destinationRGBBlendFactor],
  					       (unsigned)[c0 sourceAlphaBlendFactor], (unsigned)[c0 destinationAlphaBlendFactor], (unsigned)[c0 writeMask]);
-@@ -4494,6 +4497,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
+@@ -4494,6 +4861,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
  			if (c == nil || [c pixelFormat] == MTLPixelFormatInvalid) {
  				continue;
  			}
@@ -215,7 +646,7 @@ index 27219cb..18efead 100644
  			hakios_metal_program_set_blend_at(program, i, [c isBlendingEnabled] ? 1 : 0, (unsigned)[c rgbBlendOperation],
  							  (unsigned)[c alphaBlendOperation], (unsigned)[c sourceRGBBlendFactor],
  							  (unsigned)[c destinationRGBBlendFactor], (unsigned)[c sourceAlphaBlendFactor],
-@@ -5156,6 +5160,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
+@@ -5156,6 +5524,7 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
  	}
  	/* (private and memoryless memory is the GPU's alone: what a pass in tiles leaves undefined there is not loaded again) */
  	hakios_metal_texture_set_gpu_only(texture, [descriptor storageMode] == MTLStorageModePrivate || memoryless);
@@ -251,6 +682,73 @@ index ad81371..48f04c4 100644
          {0x52476641u, 16},  // 'RGfA': four floats
      };
      uint32_t surfaceBytes = 0;
+diff --git a/darwin/tools/mkimage26.py b/darwin/tools/mkimage26.py
+index e6d11e6..c44f04b 100644
+--- a/darwin/tools/mkimage26.py
++++ b/darwin/tools/mkimage26.py
+@@ -111,7 +111,8 @@ LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
+ # aborts without its own shaders (Darwin 27 under QEMU, once MPS had its libraries).
+ MPS = 'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/'
+ METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPSCore', 'MPSImage', 'MPSFunctions')) + \
+-    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive'))
++    tuple(f'System/Library/PrivateFrameworks/RenderBox.framework/{name}.metallib' for name in ('default', 'archive')) + \
++    ('System/Library/PrivateFrameworks/MediaCoreUI.framework/default.metallib',)
+ # --metal: the Metal libraries that stay out all the same, 0.26 GB of machine learning's and the GPU tools' that
+ # nothing on the screen draws with (GESS's MLX, Espresso, MPS's graph and neural network kernels, the GPU trace
+ # replayer)
+@@ -435,6 +436,28 @@ def package_prefix():
+           f'in /Applications, /bin/{{{",".join(SILEO_BIN)}}} into it')
+ 
+ 
++def extra_firmware():
++    """
++    LYNX_FW=DIR (or EXTRA_FW=DIR): copy flat board firmware files (e.g. Pixel 7a's
++    amss20.bin, bdwlan.elf, regdb.bin, m3.bin, aoc.bin) into /fw of the system image.
++    """
++    src = os.environ.get('LYNX_FW') or os.environ.get('EXTRA_FW')
++    if not src:
++        return
++    if not os.path.isdir(src):
++        raise SystemExit(f'mkimage26: LYNX_FW/EXTRA_FW={src} is not a directory')
++    dst = os.path.join(WORK, 'fw')
++    os.makedirs(dst, exist_ok=True)
++    copied = 0
++    for name in sorted(os.listdir(src)):
++        p = os.path.join(src, name)
++        if os.path.isfile(p):
++            shutil.copy2(p, os.path.join(dst, name))
++            copied += 1
++    size = sum(os.path.getsize(os.path.join(dst, f)) for f in os.listdir(dst) if os.path.isfile(os.path.join(dst, f)))
++    print(f'mkimage26: {copied} board firmware files in /fw ({size / 1e6:.1f} MB, from {src})')
++
++
+ def modem_firmware():
+     """
+     MODEM_FW=DIR: the phone's modem firmware as /fw of the image, where the modem driver (boot-arg modem=1,
+@@ -589,6 +612,7 @@ def main():
+     if not minimal:
+         package_prefix()
+         modem_firmware()
++        extra_firmware()
+     for name in sorted(os.listdir(CACHE)):
+         if name.endswith(('.symbols', '.atlas')):
+             continue
+@@ -616,11 +640,10 @@ def main():
+           f'.lproj directories, cache from {CACHE}')
+     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
+     if os.path.getsize(out[0]) > 0xffffffff:
+-        if not METAL:
+-            raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
+-        # (--metal: an image for the flash, which has no such limit)
+-        print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '
+-              'past what one fastboot download takes into RAM')
++        if not METAL and not os.environ.get('ALLOW_OVER_4G') and not os.environ.get('LYNX_FW') and not os.environ.get('EXTRA_FW'):
++            raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit (set ALLOW_OVER_4G=1 or LYNX_FW=DIR for lynxrun USB streaming)')
++        # (--metal or lynxrun: not bound by fastboot's 4 GiB - 1 single-download limit)
++        print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB (past fastboot 4 GiB limit; OK for flash or lynxrun USB streaming)')
+ 
+ 
+ if __name__ == '__main__':
 diff --git a/darwin/userland/inj26.sh b/darwin/userland/inj26.sh
 index e16c8d8..2b941eb 100755
 --- a/darwin/userland/inj26.sh
@@ -287,6 +785,20 @@ index e16c8d8..2b941eb 100755
  for f in "$O"/*.dylib "$O/HakiosAudio"; do
  	pac_strip "$f"
  	"$LDID" -S "$f"
+diff --git a/darwin/userland/metal.sh b/darwin/userland/metal.sh
+index 821652c..4653de7 100755
+--- a/darwin/userland/metal.sh
++++ b/darwin/userland/metal.sh
+@@ -9,6 +9,9 @@
+ # pacstrip, then ldid; root26-darwin.sh signs it ad hoc with the rest.
+ set -e
+ RN=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
++if [ "${ADRENO:-0}" != 1 ] && [ -x "$RN/userland/metal-mali.sh" ] && [ -f "$RN/../components/metal/plugin/src/mali/c_api_mali.cpp" ]; then
++	exec "$RN/userland/metal-mali.sh" "$@"
++fi
+ # shellcheck source=env.sh
+ source "$RN/userland/env.sh"
+ M=$IOS_REPO/components/metal/plugin
 diff --git a/darwin/userland/root26-darwin.sh b/darwin/userland/root26-darwin.sh
 index 5cb1421..9d0e8bb 100644
 --- a/darwin/userland/root26-darwin.sh
@@ -1285,6 +1797,112 @@ index a27bd1a..0b3db28 100644
  	ab->qmi.ce_cfg.tgt_ce_len = ab->hw_params.target_ce_count;
  	ab->qmi.ce_cfg.tgt_ce = ab->hw_params.target_ce_config;
  	ab->qmi.ce_cfg.svc_to_ce_map_len = ab->hw_params.svc_to_ce_map_len;
+diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
+index 627bd84..4d2b87a 100644
+--- a/kernel/patches/0001-build.patch
++++ b/kernel/patches/0001-build.patch
+@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
+ diff --git a/bsd/conf/files b/bsd/conf/files
+ --- a/bsd/conf/files
+ +++ b/bsd/conf/files
+-@@ -108,6 +108,61 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
++@@ -108,6 +108,73 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+  bsd/dev/unix_startup.c			standard
+  
+  bsd/dev/monotonic.c         optional config_cpu_counters
+@@ -91,6 +91,15 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/drivers.c	standard
+ +bsd/dev/board/virtio_input.c	standard
+ +bsd/dev/board/goodix.c	standard
+++bsd/dev/board/lynx_touch.c	standard
+++bsd/dev/board/lynx_battery.c	standard
+++bsd/dev/board/lynx_power.c	standard
+++bsd/dev/board/lynx_usb.c	standard
+++bsd/dev/board/lynx_serial.c	standard
+++bsd/dev/board/lynx_usbmux.c	standard
+++bsd/dev/board/lynx_blk.c	standard
+++bsd/dev/board/lynx_ptp.c	standard
+++bsd/dev/board/lynx_mali.c	standard
+ +bsd/dev/board/bt_uart.c	standard
+ +bsd/dev/board/bt_host.c	standard
+ +bsd/dev/board/bt_wcn6750.c	standard
+@@ -126,14 +135,17 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+ +bsd/dev/board/thermal.c	standard
+ +bsd/dev/board/camera.c	standard
+ +bsd/dev/board/mic.c	standard
+-+bsd/dev/board/wifi.c	standard
+++bsd/dev/board/lynx_wifi.c	standard
+++bsd/dev/board/lynx_bt.c	standard
+++bsd/dev/board/lynx_trusty.c	standard
+++bsd/dev/board/lynx_aoc.c	standard
+++bsd/dev/board/lynx_amp.c	standard
+ +bsd/dev/board/adsp.c	standard
+ +bsd/dev/board/image.c	standard
+ +bsd/dev/board/virtio_blk.c	standard
+ +bsd/dev/board/sparse.c	standard
+ +bsd/dev/board/sound.c	standard
+ +bsd/dev/board/qmi.c	standard
+-+bsd/dev/board/wlfw.c	standard
+ +bsd/dev/board/mpss.c	standard
+ +bsd/dev/board/ipa.c	standard
+ +bsd/dev/board/nas.c	standard
+@@ -144,7 +156,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/libkern/crc32.c			standard
+  bsd/libkern/random.c			standard
+-@@ -155,6 +210,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
++@@ -155,6 +218,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
+  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
+@@ -164,7 +176,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  
+  bsd/miscfs/routefs/routefs_ops.c	optional routefs
+  
+-@@ -380,6 +448,7 @@ bsd/security/audit/audit_syscalls.c		standard
++@@ -380,6 +455,7 @@ bsd/security/audit/audit_syscalls.c		standard
+  bsd/security/audit/audit_worker.c		optional config_audit
+  
+  bsd/pthread/pthread_shims.c		standard
+@@ -172,7 +184,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
+  bsd/pthread/pthread_priority.c		standard
+  bsd/pthread/pthread_workqueue.c		standard
+  
+-@@ -403,6 +472,7 @@ bsd/kern/kern_debug.c			standard
++@@ -403,6 +479,7 @@ bsd/kern/kern_debug.c			standard
+  bsd/kern/kern_symfile.c			standard
+  bsd/kern/kern_descrip.c			standard
+  bsd/kern/kern_guarded.c			standard
+@@ -207,14 +219,14 @@ diff --git a/iokit/IOKit/IOCircularDataQueueImplementation.h b/iokit/IOKit/IOCir
+ diff --git a/iokit/conf/files b/iokit/conf/files
+ --- a/iokit/conf/files
+ +++ b/iokit/conf/files
+-@@ -80,6 +80,20 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
++@@ -80,6 +80,21 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+  
+  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
+ +iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
+ +iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
+ +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
+-+iokit/Kernel/BoardGPU.cpp				optional iokitcpp
+++iokit/Kernel/LynxGPU.cpp				optional iokitcpp
+ +iokit/Kernel/BoardWLAN.cpp			optional iokitcpp
+ +iokit/Kernel/BoardBattery.cpp			optional iokitcpp
+ +iokit/Kernel/BoardHaptics.cpp			optional iokitcpp
+@@ -225,10 +237,11 @@ diff --git a/iokit/conf/files b/iokit/conf/files
+ +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
+ +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
+ +iokit/Kernel/MiniIOReport.cpp				optional iokitcpp
+++iokit/Kernel/LynxUSBMux.cpp			optional iokitcpp
+  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
+  
+  iokit/Kernel/IOCPU.cpp					optional iokitcpp
+-@@ -111,8 +125,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
++@@ -111,8 +126,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
+  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
+  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
+  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp
 diff --git a/kernel/patches/0002-platform-arm64.patch b/kernel/patches/0002-platform-arm64.patch
 index 288a790..a959815 100644
 --- a/kernel/patches/0002-platform-arm64.patch
@@ -1878,109 +2496,3 @@ index 9b75327..537754d 100644
  	for (;;) {
  		SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
  		NSArray *keys = session ? CFBridgingRelease(SCDynamicStoreCopyKeyList(session, CFSTR("Setup:/Network/Service/[^/]+/Interface"))) : nil;
-diff --git a/kernel/patches/0001-build.patch b/kernel/patches/0001-build.patch
-index 627bd84..4d2b87a 100644
---- a/kernel/patches/0001-build.patch
-+++ b/kernel/patches/0001-build.patch
-@@ -82,7 +82,7 @@ diff --git a/bsd/conf/Makefile.arm64 b/bsd/conf/Makefile.arm64
- diff --git a/bsd/conf/files b/bsd/conf/files
- --- a/bsd/conf/files
- +++ b/bsd/conf/files
--@@ -108,6 +108,61 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
-+@@ -108,6 +108,73 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
-  bsd/dev/unix_startup.c			standard
-  
-  bsd/dev/monotonic.c         optional config_cpu_counters
-@@ -91,6 +91,15 @@ diff --git a/bsd/conf/files b/bsd/conf/files
- +bsd/dev/board/drivers.c	standard
- +bsd/dev/board/virtio_input.c	standard
- +bsd/dev/board/goodix.c	standard
-++bsd/dev/board/lynx_touch.c	standard
-++bsd/dev/board/lynx_battery.c	standard
-++bsd/dev/board/lynx_power.c	standard
-++bsd/dev/board/lynx_usb.c	standard
-++bsd/dev/board/lynx_serial.c	standard
-++bsd/dev/board/lynx_usbmux.c	standard
-++bsd/dev/board/lynx_blk.c	standard
-++bsd/dev/board/lynx_ptp.c	standard
-++bsd/dev/board/lynx_mali.c	standard
- +bsd/dev/board/bt_uart.c	standard
- +bsd/dev/board/bt_host.c	standard
- +bsd/dev/board/bt_wcn6750.c	standard
-@@ -126,14 +135,17 @@ diff --git a/bsd/conf/files b/bsd/conf/files
- +bsd/dev/board/thermal.c	standard
- +bsd/dev/board/camera.c	standard
- +bsd/dev/board/mic.c	standard
--+bsd/dev/board/wifi.c	standard
-++bsd/dev/board/lynx_wifi.c	standard
-++bsd/dev/board/lynx_bt.c	standard
-++bsd/dev/board/lynx_trusty.c	standard
-++bsd/dev/board/lynx_aoc.c	standard
-++bsd/dev/board/lynx_amp.c	standard
- +bsd/dev/board/adsp.c	standard
- +bsd/dev/board/image.c	standard
- +bsd/dev/board/virtio_blk.c	standard
- +bsd/dev/board/sparse.c	standard
- +bsd/dev/board/sound.c	standard
- +bsd/dev/board/qmi.c	standard
--+bsd/dev/board/wlfw.c	standard
- +bsd/dev/board/mpss.c	standard
- +bsd/dev/board/ipa.c	standard
- +bsd/dev/board/nas.c	standard
-@@ -144,7 +156,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
-  
-  bsd/libkern/crc32.c			standard
-  bsd/libkern/random.c			standard
--@@ -155,6 +210,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
-+@@ -155,6 +218,19 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
-  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
-  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
-  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
-@@ -164,7 +176,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
-  
-  bsd/miscfs/routefs/routefs_ops.c	optional routefs
-  
--@@ -380,6 +448,7 @@ bsd/security/audit/audit_syscalls.c		standard
-+@@ -380,6 +455,7 @@ bsd/security/audit/audit_syscalls.c		standard
-  bsd/security/audit/audit_worker.c		optional config_audit
-  
-  bsd/pthread/pthread_shims.c		standard
-@@ -172,7 +184,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
-  bsd/pthread/pthread_priority.c		standard
-  bsd/pthread/pthread_workqueue.c		standard
-  
--@@ -403,6 +472,7 @@ bsd/kern/kern_debug.c			standard
-+@@ -403,6 +479,7 @@ bsd/kern/kern_debug.c			standard
-  bsd/kern/kern_symfile.c			standard
-  bsd/kern/kern_descrip.c			standard
-  bsd/kern/kern_guarded.c			standard
-@@ -207,14 +219,14 @@ diff --git a/iokit/IOKit/IOCircularDataQueueImplementation.h b/iokit/IOKit/IOCir
- diff --git a/iokit/conf/files b/iokit/conf/files
- --- a/iokit/conf/files
- +++ b/iokit/conf/files
--@@ -80,6 +80,20 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
-+@@ -80,6 +80,21 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
-  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
-  
-  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
- +iokit/Kernel/GenericARMPE.cpp			optional iokitcpp
- +iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
- +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
--+iokit/Kernel/BoardGPU.cpp				optional iokitcpp
-++iokit/Kernel/LynxGPU.cpp				optional iokitcpp
- +iokit/Kernel/BoardWLAN.cpp			optional iokitcpp
- +iokit/Kernel/BoardBattery.cpp			optional iokitcpp
- +iokit/Kernel/BoardHaptics.cpp			optional iokitcpp
-@@ -225,10 +237,11 @@ diff --git a/iokit/conf/files b/iokit/conf/files
- +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
- +iokit/Kernel/MiniIONetworkStack.cpp			optional iokitcpp
- +iokit/Kernel/MiniIOReport.cpp				optional iokitcpp
-++iokit/Kernel/LynxUSBMux.cpp			optional iokitcpp
-  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
-  
-  iokit/Kernel/IOCPU.cpp					optional iokitcpp
--@@ -111,8 +125,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
-+@@ -111,8 +126,10 @@ iokit/Tests/TestServices/TestIODeviceMemoryRosetta.cpp optional iokitcpp
-  iokit/Tests/TestServices/TestIOUserClient2022Entitlements.cpp optional iokitcpp
-  iokit/Tests/TestServices/TestIOServiceUserNotification.cpp optional iokitcpp
-  iokit/Tests/TestServices/TestIODataQueues.cpp optional iokitcpp

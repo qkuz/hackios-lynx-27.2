@@ -1156,6 +1156,7 @@ struct DrawJob {
     uint32_t blend[4];
     unsigned mode, count, instances, vertex_start;
     uint32_t dcd0, dcd1, dcd2, tiler_flags, scissor_min, scissor_max;
+    uint32_t min_z = 0, max_z = 0x3f800000;
     hakios_metal_texture *textures[MALI_KERNEL_TEXTURES];
     uint32_t samplers[MALI_KERNEL_TEXTURES][8];
     unsigned texture_count, sampler_count;
@@ -1863,8 +1864,8 @@ emitDraw(hakios_metal_device *d, const DrawJob &dj, uint8_t *area, uint64_t area
     s[n++] = move48(40, pass_va);                                               // the pass's tiler context
     s[n++] = move32(42, dj.scissor_min);
     s[n++] = move32(43, dj.scissor_max);
-    s[n++] = move32(44, 0);                                                     // depth clamps 0 .. 1
-    s[n++] = move32(45, 0x3f800000);
+    s[n++] = move32(44, dj.min_z);                                              // depth clamps (viewport znear..zfar)
+    s[n++] = move32(45, dj.max_z);
     s[n++] = move48(46, 0);                                                     // no occlusion query
     s[n++] = move32(48, dj.vary_size);
     s[n++] = move48(50, (area_va + bl_at) | dj.rts);                           // a blend descriptor a target
@@ -5437,9 +5438,16 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
     std::vector<hakios_metal_buffer *> used;
     struct hakios_metal_viewport vp = viewport ? *viewport :
         hakios_metal_viewport{ 0, 0, (double)t->width, (double)t->height, 0, 1 };
-    // Metal's viewport: origin top left, NDC y up, z in [0, 1]
+    // Metal's viewport: origin top left, NDC y up, z in [0, 1] -> window z in [znear, zfar]
     float scale[3] = { (float)(vp.width / 2), (float)(-vp.height / 2), (float)(vp.zfar - vp.znear) };
     float offset[3] = { (float)(vp.x + vp.width / 2), (float)(vp.y + vp.height / 2), (float)vp.znear };
+    {
+        float z0 = (float)vp.znear, z1 = (float)vp.zfar;
+        float minz = z0 < z1 ? z0 : z1;
+        float maxz = z0 > z1 ? z0 : z1;
+        memcpy(&dj.min_z, &minz, 4);
+        memcpy(&dj.max_z, &maxz, 4);
+    }
     nothingVa(d);       // (for a buffer a stage declares and nothing is bound at)
     if (!stagePushConstants(p->vs, vs_buffers, vs_offsets, vs_count, scale, offset, vertex_start, base_instance, dj.vs_fau, used) ||
         !stagePushConstants(p->fs, fs_buffers, fs_offsets, fs_count, scale, offset, vertex_start, base_instance, dj.fs_fau, used)) {

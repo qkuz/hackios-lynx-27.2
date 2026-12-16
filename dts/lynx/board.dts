@@ -1,0 +1,14 @@
+/dts-v1/;
+
+// Google Pixel 7a (lynx, Tensor G2 / gs201).
+/ {
+	name = "lynx";
+	description = "Google Pixel 7a";
+	soc = "gs201";
+	features = <>;
+
+	// Software brightness on the bootloader's DECON0 framebuffer (1080x2400).
+	backlight {
+		type = "soft";
+	};
+};

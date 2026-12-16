@@ -1,0 +1,17 @@
+/dts-v1/;
+
+// Google Tensor G2 (gs201) SoC platform description for HakiOS.
+/ {
+	name = "gs201";
+	description = "Google Tensor G2 (gs201)";
+
+	platform {
+		io-base = <0x10000000>;
+		io-size = <0x10000000>;
+		gic-dist = <0x10400000>;
+		gic-redist = <0x10440000>;
+		cores = <8>;
+		core-shift = <8>;
+		psci = "smc";
+	};
+};

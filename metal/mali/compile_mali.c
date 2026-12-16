@@ -1,5 +1,5 @@
 /*
- * The Mali build's shader compiler: a Metal compute function's AIR compiled for the Pixel 8a's Mali-G715 (see
+ * The Mali build's shader compiler: a Metal compute function's AIR compiled for the Pixel 7a's Mali-G710 (see
  * compile_mali.h for what the code expects of the dispatch). hakios-kernel's tools/mesa/pan/air_pan.c as a library:
  *
  *   AIR -> air_to_nir (tools/mesa/air, the function constants applied)
@@ -9,7 +9,7 @@
  *          hardware runs whole threadgroups, Metal runs only the grid's threads)
  *       -> pan_preprocess_nir, pan_postprocess_nir
  *       -> threads_per_threadgroup and threadgroups_per_grid from push constants (as panvk's sysvals)
- *       -> pan_shader_compile, GPU_ID 0xb8a21020, the first MALI_KERNEL_RESERVED push-constant words the driver's
+ *       -> pan_shader_compile, GPU_ID 0xa8620004 (Mali-G710), the first MALI_KERNEL_RESERVED push-constant words the driver's
  *
  * Threadgroup memory (wls_size, the static arrays; a [[threadgroup(0)]] argument lies past them, sized by the encoder)
  * and spilled registers (tls_size, per thread) are the dispatch's to provide: c_api_mali.cpp's local storage descriptor.
@@ -332,6 +332,146 @@ bound_to_grid(nir_shader *s)
 }
 
 /* what the back end cannot take (Mesa's asserts are compiled out: it would emit garbage), by name */
+static void
+read_const_bytes(const uint8_t *data, size_t data_size, uint32_t offset, unsigned comps, unsigned bits,
+    nir_const_value out[NIR_MAX_VEC_COMPONENTS])
+{
+	const unsigned elem_bytes = bits / 8;
+
+	for (unsigned c = 0; c < comps; c++) {
+		memset(&out[c], 0, sizeof(out[c]));
+		const uint32_t pos = offset + c * elem_bytes;
+		if (elem_bytes > 0 && (size_t)pos + elem_bytes <= data_size) {
+			memcpy(&out[c], data + pos, elem_bytes);
+		}
+	}
+}
+
+struct lower_const_state {
+	bool scratch_ready;
+	uint32_t scratch_base;
+};
+
+static bool
+lower_load_constant_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+	if (in->intrinsic != nir_intrinsic_load_constant) {
+		return false;
+	}
+	struct lower_const_state *st = (struct lower_const_state *)data;
+	nir_shader *s = b->shader;
+	const uint8_t *cdata = (const uint8_t *)s->constant_data;
+	const uint32_t total = s->constant_data_size;
+	const unsigned comps = in->def.num_components;
+	const unsigned bits = in->def.bit_size;
+	const unsigned elem_bytes = comps * (bits / 8);
+	const uint32_t base = nir_intrinsic_base(in);
+	uint32_t range = nir_intrinsic_range(in);
+	const uint32_t align_mul = nir_intrinsic_align_mul(in);
+	const uint32_t align_off = nir_intrinsic_align_offset(in);
+
+	b->cursor = nir_before_instr(&in->instr);
+
+	if (cdata == NULL || total == 0 || base >= total || elem_bytes == 0) {
+		nir_def *zero = nir_imm_zero(b, comps, bits);
+		nir_def_rewrite_uses(&in->def, zero);
+		nir_instr_remove(&in->instr);
+		return true;
+	}
+	if (range == 0 || range > total - base) {
+		range = total - base;
+	}
+
+	nir_def *off = in->src[0].ssa;
+	if (nir_src_is_const(in->src[0])) {
+		const uint32_t c_off = (uint32_t)nir_src_as_uint(in->src[0]);
+		nir_const_value cv[NIR_MAX_VEC_COMPONENTS];
+		read_const_bytes(cdata, total, base + c_off, comps, bits, cv);
+		nir_def *imm = nir_build_imm(b, comps, bits, cv);
+		nir_def_rewrite_uses(&in->def, imm);
+		nir_instr_remove(&in->instr);
+		return true;
+	}
+
+	/* Small constant tables (e.g. 6-vertex quad arrays in vertex shaders): inline bcsel chain, zero TLS. */
+	const uint32_t stride = align_mul ? align_mul : 1;
+	if (align_off < stride && range > align_off) {
+		const uint32_t n_entries = (range - align_off + stride - 1) / stride;
+		if (n_entries > 0 && n_entries <= 16) {
+			nir_const_value cv[NIR_MAX_VEC_COMPONENTS];
+			read_const_bytes(cdata, total, base + align_off, comps, bits, cv);
+			nir_def *res = nir_build_imm(b, comps, bits, cv);
+			for (uint32_t k = 1; k < n_entries; k++) {
+				const uint32_t off_k = align_off + k * stride;
+				if ((uint64_t)base + off_k + elem_bytes > total) {
+					break;
+				}
+				read_const_bytes(cdata, total, base + off_k, comps, bits, cv);
+				nir_def *imm = nir_build_imm(b, comps, bits, cv);
+				res = nir_bcsel(b, nir_ieq_imm(b, off, off_k), imm, res);
+			}
+			nir_def_rewrite_uses(&in->def, res);
+			nir_instr_remove(&in->instr);
+			return true;
+		}
+	}
+
+	/* Larger constant tables (e.g. DCT/LUT tables): materialize once in TLS scratch at entrypoint. */
+	const uint32_t padded = (total + 15u) & ~15u;
+	if (!st->scratch_ready) {
+		const uint32_t sbase = (s->scratch_size + 15u) & ~15u;
+		if (sbase + padded > 16384u) {
+			return false;
+		}
+		st->scratch_base = sbase;
+		s->scratch_size = sbase + padded;
+		st->scratch_ready = true;
+		nir_builder eb = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+		for (uint32_t pos = 0; pos < padded; pos += 16) {
+			uint32_t w[4] = { 0, 0, 0, 0 };
+			uint32_t rem = pos < total ? total - pos : 0;
+			if (rem > 16) rem = 16;
+			if (rem > 0) memcpy(w, cdata + pos, rem);
+			nir_store_scratch(&eb, nir_imm_ivec4(&eb, (int)w[0], (int)w[1], (int)w[2], (int)w[3]),
+			    nir_imm_int(&eb, (int)(sbase + pos)), .align_mul = 16, .align_offset = 0, .write_mask = 0xf);
+		}
+	}
+
+	uint32_t eff_am = align_mul;
+	if (eff_am == 0 || (eff_am & (eff_am - 1)) != 0) {
+		eff_am = 1;
+	}
+	if (eff_am > 16) {
+		eff_am = 16;
+	}
+	uint32_t eff_ao = align_off % eff_am;
+	uint32_t max_off = total > base + elem_bytes ? total - base - elem_bytes : 0;
+	if (eff_ao == 0) {
+		max_off &= ~(eff_am - 1);
+	} else {
+		eff_am = 1;
+		eff_ao = 0;
+	}
+	nir_def *clamped = nir_umin(b, off, nir_imm_int(b, (int)max_off));
+	nir_def *addr = nir_iadd_imm(b, clamped, (int)(st->scratch_base + base));
+	uint32_t final_ao = (st->scratch_base + base + eff_ao) % eff_am;
+	nir_def *res = nir_load_scratch(b, comps, bits, addr, .align_mul = eff_am, .align_offset = final_ao);
+	nir_def_rewrite_uses(&in->def, res);
+	nir_instr_remove(&in->instr);
+	return true;
+}
+
+static bool
+lower_load_constants(nir_shader *s)
+{
+	struct lower_const_state st = { false, 0 };
+	bool progress = nir_shader_intrinsics_pass(s, lower_load_constant_instr, nir_metadata_control_flow, &st);
+	if (progress) {
+		s->constant_data_size = 0;
+	}
+	return progress;
+}
+
 static const char *
 refusal(nir_shader *s)
 {
@@ -365,10 +505,11 @@ refusal(nir_shader *s)
 				case nir_intrinsic_load_deref:
 				case nir_intrinsic_store_deref:
 				case nir_intrinsic_copy_deref:
+				case nir_intrinsic_load_constant:
 				case nir_intrinsic_abort:
 					fprintf(stderr, "mali compile: refusing %s with unlowered intrinsic %s\n",
 					    s->info.name ? s->info.name : "?", nir_intrinsic_infos[in->intrinsic].name);
-					return "an unlowered NIR deref or abort intrinsic";
+					return "an unlowered NIR deref, load_constant, or abort intrinsic";
 				default:
 					break;
 				}
@@ -1063,14 +1204,15 @@ compile_nir(nir_shader *s, mesa_shader_stage want, const void *vs_varyings, stru
 	if (want == MESA_SHADER_COMPUTE) {
 		bound_to_grid(s);
 	}
+	NIR_PASS(_, s, nir_lower_system_values);
+	NIR_PASS(_, s, nir_lower_compute_system_values, NULL);
 	if (want == MESA_SHADER_FRAGMENT && !s->info.fs.pixel_center_integer) {
 		/* Metal's [[position]] is the pixel's centre (x + 0.5, y + 0.5); panfrost's frag_coord is the pixel's corner
 		 * (nir_lower_frag_coord_to_pixel_coord: "pixel-center lowering already applied", as a Vulkan driver does with
-		 * this pass). Without it every position a shader read was half a pixel up and left. */
+		 * this pass). Must run AFTER nir_lower_system_values so air_to_nir's SYSTEM_VALUE_FRAG_COORD variable has been
+		 * lowered to nir_intrinsic_load_frag_coord. Without it every position a shader read was half a pixel up and left. */
 		NIR_PASS(_, s, nir_lower_wpos_center);
 	}
-	NIR_PASS(_, s, nir_lower_system_values);
-	NIR_PASS(_, s, nir_lower_compute_system_values, NULL);
 	NIR_PASS(_, s, nir_lower_global_vars_to_local);
 	NIR_PASS(_, s, nir_lower_vars_to_ssa);
 	clock_gettime(CLOCK_MONOTONIC, &ts1);
@@ -1087,8 +1229,9 @@ compile_nir(nir_shader *s, mesa_shader_stage want, const void *vs_varyings, stru
 		if (want == MESA_SHADER_FRAGMENT && blend_now != NULL && blend_now->mask != 0) {
 			lower_shader_blend(s, blend_now, out);
 		}
-		NIR_PASS(_, s, nir_opt_constant_folding);
 	}
+	NIR_PASS(_, s, nir_opt_constant_folding);
+	NIR_PASS(_, s, lower_load_constants);
 	NIR_PASS(_, s, nir_shader_instructions_pass, lower_res_indices, nir_metadata_control_flow, NULL);
 	if (want == MESA_SHADER_VERTEX) {
 		/* where the varyings go, compact, as panvk lays them out; the fragment stage is compiled against the same */
