@@ -80,10 +80,18 @@ Pull the firmware from your own Pixel 7a's `/vendor/firmware` into two places:
 
 Also unpack your own `iPhone12,1` iOS 27.2 (`24B119`) IPSW using upstream `darwin/tools/unpack.sh` into `../ios27` (or set `IOS=/path/to/ios27`).
 
-### 3. Build the XNU kernel and convert it to GSPE
+### 3. Build the XNU kernel (+ `ath11k` Wi-Fi driver) and convert it to GSPE
 
 ```bash
 cd hakios-xnu-kernel
+# First pass: builds xnu-clang/ld64 host wrappers and XNU
+XNU_CLANG_DIR=/usr/lib/llvm-20/bin bash kernel/build.sh
+
+# Build Linux ath11k + FreeBSD LinuxKPI Wi-Fi driver ($XNUDEPS/build/ath11k/out/ath11k.o)
+# Without this step, WCN6740 PCIe/MHI starts but hakios_lx_start() returns ENXIO (6) and Wi-Fi cannot scan.
+XNU_CLANG_DIR=/usr/lib/llvm-20/bin bash kernel/lx/build.sh
+
+# Relink XNU with ath11k.o (~5 seconds)
 XNU_CLANG_DIR=/usr/lib/llvm-20/bin bash kernel/build.sh
 
 python3 ../hackios-lynx-27.2/mkpe-manifest.py \
